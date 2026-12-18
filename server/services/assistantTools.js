@@ -3,7 +3,11 @@ import { z } from 'zod';
 const ASSISTANT_DB_TIMEOUT_MS = 5000;
 const CONTEXT_CACHE_TTL_MS = 60_000;
 
-const httpsUrl = z.string().url().max(2048).refine((value) => new URL(value).protocol === 'https:', 'يجب استخدام رابط HTTPS.');
+export const assistantWebUrl = z.string().url().refine((value) => {
+  const url = new URL(value);
+  return ['http:', 'https:'].includes(url.protocol) && Boolean(url.hostname) && !url.username && !url.password;
+}, 'أدخل رابط HTTP أو HTTPS صالحاً دون بيانات دخول.');
+const webUrl = assistantWebUrl;
 const shortText = (max) => z.string().trim().min(1).max(max);
 
 let cachedCategories = null;
@@ -37,8 +41,8 @@ const schemas = {
     description: z.string().trim().max(4000).default(''),
     category_id: shortText(160),
     stock: z.number().int().min(0).max(1_000_000),
-    image_urls: z.array(httpsUrl).min(1).max(12),
-    video_url: httpsUrl.optional(),
+    image_urls: z.array(webUrl).min(1),
+    video_url: webUrl.optional(),
   }).strict(),
   publish_product: z.object({ product_id: z.number().int().positive() }).strict(),
   update_product: z.object({
@@ -52,14 +56,14 @@ const schemas = {
   }).strict().refine((data) => Object.keys(data).some((key) => key !== 'product_id'), 'أدخل حقلاً واحداً على الأقل للتعديل.'),
   attach_product_media: z.object({
     product_id: z.number().int().positive(),
-    media_urls: z.array(httpsUrl).min(1).max(12),
-    set_main_url: httpsUrl.optional(),
+    media_urls: z.array(webUrl).min(1),
+    set_main_url: webUrl.optional(),
   }).strict(),
   update_banner: z.object({
     slot: z.enum(['hero']),
-    media_url: httpsUrl,
+    media_url: webUrl,
     media_type: z.enum(['image', 'video']),
-    link_url: httpsUrl.optional(),
+    link_url: webUrl.optional(),
     headline: z.string().trim().max(180).optional(),
     subheadline: z.string().trim().max(500).optional(),
   }).strict(),
@@ -90,10 +94,10 @@ const settingSchemas = {
     text: z.string().trim().max(240),
     backgroundColor: z.string().regex(/^#[0-9a-f]{6}$/i),
     textColor: z.string().regex(/^#[0-9a-f]{6}$/i),
-    linkUrl: z.union([z.literal(''), httpsUrl]),
+    linkUrl: z.union([z.literal(''), webUrl]),
   }).strict(),
   contact: z.object({
-    whatsappNumber: z.string().trim().max(32),
+    whatsappNumber: z.string().trim().max(32).regex(/^(?:\+?[0-9][0-9\s()-]{4,30})?$/, 'أدخل رقم واتساب مع رمز الدولة، دون رابط.'),
     feedbackEmail: z.union([z.literal(''), z.string().email().max(254)]),
   }).strict(),
   sections: z.object({
@@ -104,7 +108,7 @@ const settingSchemas = {
 };
 
 const editableSettingsContext = {
-  promo_bar: 'enabled:boolean, text:string <=240, backgroundColor:#RRGGBB, textColor:#RRGGBB, linkUrl:HTTPS URL or empty',
+  promo_bar: 'enabled:boolean, text:string <=240, backgroundColor:#RRGGBB, textColor:#RRGGBB, linkUrl:HTTP/HTTPS URL or empty',
   contact: 'whatsappNumber:string <=32, feedbackEmail:email or empty',
   sections: 'offersEnabled:boolean, tutorialsConfigured:boolean, reelsConfigured:boolean',
 };
@@ -204,13 +208,48 @@ export function clearAssistantContextCache() {
   categoriesCacheExpiresAt = 0;
 }
 
-async function persistPending(supabase, actorId, actionType, payload, preview) {
-  const { error: cleanupError } = await withAssistantDbTimeout(
-    supabase.from('assistant_pending_actions').delete().lt('expires_at', new Date().toISOString()),
+export async function createAssistantBatchState(supabase, actorId, batchId, settings) {
+  const state = {
+    batchId,
+    catalog: undefined,
+    settings: settings.map((setting) => ({ ...setting })),
+    expiredActionsCleaned: false,
+  };
+  if (!batchId) return state;
+
+  const { data, error } = await withAssistantDbTimeout(
+    supabase.from('assistant_pending_actions')
+      .select('action_type,payload,created_at')
+      .eq('actor_id', actorId).eq('batch_id', batchId)
+      .is('confirmed_at', null).is('canceled_at', null).gt('expires_at', new Date().toISOString())
+      .order('created_at', { ascending: true }).order('id', { ascending: true }),
   );
-  if (cleanupError) throw cleanupError;
+  if (error) throw error;
+  for (const action of data || []) {
+    const { targetTable, targetId, nextState } = action.payload || {};
+    if (targetTable === 'store_settings' && targetId === 'products' && Array.isArray(nextState)) {
+      state.catalog = nextState;
+    } else if (targetTable === 'site_settings' && typeof targetId === 'string' && nextState) {
+      const current = state.settings.find((setting) => setting.key === targetId);
+      const updated = { key: targetId, ...nextState, updated_at: action.created_at };
+      if (current) Object.assign(current, updated);
+      else state.settings.push(updated);
+    }
+  }
+  return state;
+}
+
+async function persistPending(supabase, actorId, actionType, payload, preview, batchState) {
+  if (!batchState?.expiredActionsCleaned) {
+    const { error: cleanupError } = await withAssistantDbTimeout(
+      supabase.from('assistant_pending_actions').delete().lt('expires_at', new Date().toISOString()),
+    );
+    if (cleanupError) throw cleanupError;
+    if (batchState) batchState.expiredActionsCleaned = true;
+  }
   const { data, error } = await withAssistantDbTimeout(supabase.from('assistant_pending_actions').insert({
     actor_id: actorId,
+    batch_id: batchState?.batchId || null,
     action_type: actionType,
     payload,
     preview,
@@ -252,35 +291,57 @@ function assertCategoryExists(catalog, categoryId) {
   }
 }
 
-async function createCatalogPending(supabase, actorId, actionType, makeNext, preview) {
-  const previous = await loadCatalog(supabase);
+async function createCatalogPending(context, actionType, makeNext, preview, currentCatalog) {
+  const { supabase, actorId, batchState } = context;
+  const previous = currentCatalog || await getWriteCatalog(context);
   const next = makeNext(previous);
   const pendingAction = await persistPending(supabase, actorId, actionType, {
     targetTable: 'store_settings',
     targetId: 'products',
     expectedState: previous,
     nextState: next,
-  }, preview);
+  }, preview, batchState);
+  if (batchState) batchState.catalog = next;
   return { pending_action: pendingAction };
 }
 
-async function createSettingPending(supabase, actorId, actionType, key, nextValue, preview) {
-  const { data, error } = await withAssistantDbTimeout(
-    supabase.from('site_settings').select('section,value').eq('key', key).maybeSingle(),
-  );
-  if (error) throw error;
-  const previous = data ? { section: data.section, value: data.value } : null;
+async function getWriteCatalog(context) {
+  if (!context.batchState) return loadCatalog(context.supabase);
+  if (!context.batchState.catalog) context.batchState.catalog = await loadCatalog(context.supabase);
+  return context.batchState.catalog;
+}
+
+async function createSettingPending(context, actionType, key, nextValue, preview) {
+  const { supabase, actorId, batchState } = context;
+  let previous;
+  if (batchState?.settings) {
+    const row = batchState.settings.find((setting) => setting.key === key);
+    previous = row?.updated_at ? { section: row.section, value: row.value } : null;
+  } else {
+    const { data, error } = await withAssistantDbTimeout(
+      supabase.from('site_settings').select('section,value').eq('key', key).maybeSingle(),
+    );
+    if (error) throw error;
+    previous = data ? { section: data.section, value: data.value } : null;
+  }
   const next = { section: 'storefront', value: nextValue };
   const pendingAction = await persistPending(supabase, actorId, actionType, {
     targetTable: 'site_settings',
     targetId: key,
     expectedState: previous,
     nextState: next,
-  }, preview);
+  }, preview, batchState);
+  if (batchState?.settings) {
+    const row = batchState.settings.find((setting) => setting.key === key);
+    const updated = { key, ...next, updated_at: new Date().toISOString() };
+    if (row) Object.assign(row, updated);
+    else batchState.settings.push(updated);
+  }
   return { pending_action: pendingAction };
 }
 
-async function runTool(name, input, { supabase, actorId }) {
+async function runTool(name, input, context) {
+  const { supabase, actorId, batchState } = context;
   const args = schemas[name]?.parse(input);
   if (!args) throw new Error('الأداة المطلوبة غير متاحة.');
   if (name === 'get_store_summary') {
@@ -318,7 +379,7 @@ async function runTool(name, input, { supabase, actorId }) {
     return args.section ? rows.filter((row) => row.section === args.section) : rows;
   }
   if (name === 'create_product_draft') {
-    const catalog = await loadCatalog(supabase);
+    const catalog = await getWriteCatalog(context);
     assertCategoryExists(catalog, args.category_id);
     const id = Math.max(0, ...catalog.map((product) => Number(product.id) || 0)) + 1;
     const media = args.image_urls.map((url) => ({ type: 'image', url }));
@@ -329,14 +390,14 @@ async function runTool(name, input, { supabase, actorId }) {
       colorName: '', rating: 0, reviews: 0, badge: '', image: args.image_urls[0],
       images: args.image_urls.map((img) => ({ color: '', img })), media, sizes: [], colors: [],
     };
-    const pending = await createCatalogPending(supabase, actorId, name, (current) => {
+    const pending = await createCatalogPending(context, name, (current) => {
       if (current.some((item) => Number(item.id) === id)) throw new Error('تغيرت قائمة المنتجات. أعد المحاولة.');
       return [...current, product];
-    }, { title: 'مسودة منتج جديدة', product });
+    }, { title: 'مسودة منتج جديدة', product }, catalog);
     return pending;
   }
   if (name === 'publish_product' || name === 'update_product' || name === 'attach_product_media') {
-    const catalog = await loadCatalog(supabase);
+    const catalog = await getWriteCatalog(context);
     const index = productById(catalog, args.product_id);
     if (index < 0) throw new Error('لم يتم العثور على المنتج.');
     const before = catalog[index];
@@ -365,7 +426,7 @@ async function runTool(name, input, { supabase, actorId }) {
         && !currentImages.some((image) => image.img === args.set_main_url)) {
         throw new Error('يجب اختيار الصورة الرئيسية من وسائط المنتج الحالية أو المرفقة.');
       }
-      const newMedia = args.media_urls.map((url) => ({ type: /\.(mp4|webm|mov|ogv|m4v)(?:[?#]|$)/i.test(url) ? 'video' : 'image', url }));
+      const newMedia = args.media_urls.map((url) => ({ type: /\.(mp4|webm|mov|ogv|m4v|mpeg|3gp|3g2)(?:[?#]|$)/i.test(url) ? 'video' : 'image', url }));
       after = { ...before, media: [...currentMedia, ...newMedia] };
       if (args.set_main_url) {
         after.image = args.set_main_url;
@@ -375,13 +436,16 @@ async function runTool(name, input, { supabase, actorId }) {
     }
     const next = [...catalog];
     next[index] = after;
-    const pendingAction = await persistPending(supabase, actorId, name, {
-      targetTable: 'store_settings', targetId: 'products', expectedState: catalog, nextState: next,
-    }, { title: previewTitle, before, after });
-    return { pending_action: pendingAction };
+    return createCatalogPending(context, name, (current) => {
+      const currentIndex = productById(current, args.product_id);
+      if (currentIndex < 0) throw new Error('لم يتم العثور على المنتج.');
+      const updated = [...current];
+      updated[currentIndex] = after;
+      return updated;
+    }, { title: previewTitle, before, after }, catalog);
   }
   if (name === 'update_banner') {
-    const settings = await loadSiteSettings(supabase);
+    const settings = batchState?.settings || await loadSiteSettings(supabase);
     const row = settings.find((setting) => setting.key === 'hero');
     const currentHero = row?.value || {};
     const nextHero = {
@@ -392,12 +456,13 @@ async function runTool(name, input, { supabase, actorId }) {
       ...(args.headline !== undefined ? { titleLine1: args.headline } : {}),
       ...(args.subheadline !== undefined ? { description: args.subheadline } : {}),
     };
-    return createSettingPending(supabase, actorId, name, 'hero', nextHero, { title: 'تحديث بانر الواجهة', before: currentHero, after: nextHero });
+    return createSettingPending(context, name, 'hero', nextHero, { title: 'تحديث بانر الواجهة', before: currentHero, after: nextHero });
   }
   if (name === 'update_site_setting') {
     const value = settingSchemas[args.key].parse(args.value);
-    const current = (await loadSiteSettings(supabase)).find((setting) => setting.key === args.key)?.value;
-    return createSettingPending(supabase, actorId, name, args.key, value, {
+    const settings = batchState?.settings || await loadSiteSettings(supabase);
+    const current = settings.find((setting) => setting.key === args.key)?.value;
+    return createSettingPending(context, name, args.key, value, {
       title: 'تحديث إعدادات المتجر', key: args.key, before: current, after: value,
     });
   }
@@ -472,6 +537,29 @@ export async function confirmAssistantAction(supabase, actorId, pendingId) {
   if (consumeError) throw consumeError;
   clearAssistantContextCache();
   return { ok: true, preview: pending.preview };
+}
+
+export async function confirmAssistantActions(supabase, actorId, pendingIds) {
+  const parsedIds = z.array(z.string().uuid()).min(1).max(50).safeParse(pendingIds);
+  if (!parsedIds.success || new Set(parsedIds.data || []).size !== parsedIds.data?.length) {
+    throw Object.assign(new Error('قائمة المعاينات غير صالحة.'), { status: 400 });
+  }
+  if (parsedIds.data.length === 1) return confirmAssistantAction(supabase, actorId, parsedIds.data[0]);
+  const { data, error } = await withAssistantDbTimeout(
+    supabase.rpc('assistant_confirm_pending_batch', {
+      p_actor_id: actorId,
+      p_pending_ids: parsedIds.data,
+    }),
+    30_000,
+  );
+  if (error) {
+    if (error.code === '40001' || error.code === 'P0001') {
+      throw Object.assign(new Error('تعذر تأكيد المجموعة لأن إحدى المعاينات انتهت أو تغيرت بيانات المتجر. أعد إرسال الطلب لمراجعة أحدث البيانات.'), { status: 409 });
+    }
+    throw error;
+  }
+  clearAssistantContextCache();
+  return { ok: true, confirmed_count: Number(data?.confirmed_count) || parsedIds.data.length };
 }
 
 export async function cancelAssistantAction(supabase, actorId, pendingId) {

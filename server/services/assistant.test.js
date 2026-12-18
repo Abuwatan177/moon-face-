@@ -23,6 +23,50 @@ function fakeSupabase(catalog = []) {
   };
 }
 
+function fakeBatchSupabase(catalog) {
+  const pending = [];
+  return {
+    pending,
+    from(table) {
+      const filters = {};
+      let inserted;
+      const query = {
+        select() { return this; },
+        eq(field, value) { filters[field] = value; return this; },
+        is() { return this; },
+        gt() { return this; },
+        order() { return this; },
+        delete() { return this; },
+        lt() { return this; },
+        insert(value) { inserted = value; return this; },
+        abortSignal() { return this; },
+        async maybeSingle() {
+          if (table === 'store_settings' && filters.key === 'products') return { data: { value: catalog }, error: null };
+          if (table === 'store_settings' && filters.key === 'site_content') return { data: { value: {} }, error: null };
+          return { data: null, error: null };
+        },
+        async single() {
+          const row = {
+            ...inserted,
+            id: `12edc105-e218-4f2a-8903-57d58f42dd${String(pending.length + 1).padStart(2, '0')}`,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+            created_at: new Date(Date.now() + pending.length).toISOString(),
+          };
+          pending.push(row);
+          return { data: row, error: null };
+        },
+        then(resolve, reject) {
+          const data = table === 'assistant_pending_actions'
+            ? pending.filter((action) => action.actor_id === filters.actor_id && action.batch_id === filters.batch_id)
+            : [];
+          return Promise.resolve({ data, error: null }).then(resolve, reject);
+        },
+      };
+      return query;
+    },
+  };
+}
+
 test('assistant uses Gemini function calling and formats tool results without another model round-trip', async () => {
   const previousKey = process.env.GEMINI_API_KEY;
   const previousModel = process.env.GEMINI_MODEL;
@@ -38,7 +82,7 @@ test('assistant uses Gemini function calling and formats tool results without an
     assert.equal(request.tools[0].functionDeclarations.length, 11);
     assert.equal(request.tools[0].functionDeclarations[0].name, 'get_store_summary');
     assert.equal(request.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
-    assert.equal(request.generationConfig.maxOutputTokens, 512);
+    assert.equal(request.generationConfig.maxOutputTokens, 4096);
     assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
     return new Response(JSON.stringify({
       candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'list_categories', args: {} } }] } }],
@@ -60,6 +104,102 @@ test('assistant uses Gemini function calling and formats tool results without an
     else process.env.GEMINI_API_KEY = previousKey;
     if (previousModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = previousModel;
+  }
+});
+
+test('multiple Gemini tool calls become one staged pending-actions response', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousModel = process.env.GEMINI_MODEL;
+  const previousFetch = globalThis.fetch;
+  const batchId = 'f46b10a0-5034-47a2-9802-445b08a08e18';
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  delete process.env.GEMINI_MODEL;
+  let requestCount = 0;
+  globalThis.fetch = async (_url, options) => {
+    requestCount += 1;
+    const request = JSON.parse(options.body);
+    assert.equal(request.generationConfig.maxOutputTokens, 4096);
+    return new Response(JSON.stringify({
+      candidates: [{
+        content: {
+          role: 'model',
+          parts: [
+            { functionCall: { name: 'update_product', args: { product_id: 8, price: 25 } } },
+            { functionCall: { name: 'update_product', args: { product_id: 9, price: 35 } } },
+          ],
+        },
+      }],
+    }), { status: 200 });
+  };
+  const supabase = fakeBatchSupabase([
+    { id: 8, name: 'منتج أول', nameAr: 'منتج أول', category: 'حجاب', price: 20, status: 'published' },
+    { id: 9, name: 'منتج ثانٍ', nameAr: 'منتج ثانٍ', category: 'حجاب', price: 30, status: 'published' },
+  ]);
+  try {
+    const result = await handleAssistantChat({
+      supabase,
+      actorId: 'owner-id',
+      input: { message: 'عدّل سعر المنتجين', attachedUrls: [], batchId },
+    });
+    assert.equal(requestCount, 1);
+    assert.equal(result.pending_actions.length, 2);
+    assert.equal(result.pending_action, undefined);
+    assert.equal(supabase.pending[1].payload.expectedState[0].price, 25);
+    assert.equal(supabase.pending[1].payload.nextState[1].price, 35);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+    if (previousModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = previousModel;
+  }
+});
+
+test('large current prompt and all media URLs remain intact while history is limited to four', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  const message = `تعديل كبير\n${'وصف المنتج '.repeat(700)}`;
+  const attachedUrls = Array.from({ length: 15 }, (_, index) => `${index === 0 ? 'http' : 'https'}://cdn.example.com/${index}.webp?signature=${'a'.repeat(1200)}`);
+  const history = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'model',
+    text: `history-${index}`,
+  }));
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    assert.equal(request.contents.length, 5);
+    assert.deepEqual(request.contents.slice(0, 4).map((item) => item.parts[0].text), ['history-2', 'history-3', 'history-4', 'history-5']);
+    const currentText = request.contents[4].parts[0].text;
+    assert.ok(currentText.startsWith(message));
+    for (const url of attachedUrls) assert.ok(currentText.includes(url));
+    return new Response(JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'تمت مراجعة الطلب.' }] } }],
+    }), { status: 200 });
+  };
+  try {
+    const result = await handleAssistantChat({
+      supabase: fakeSupabase(),
+      actorId: 'owner-id',
+      input: { message, attachedUrls, history },
+    });
+    assert.equal(result.reply, 'تمت مراجعة الطلب.');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('assistant rejects unsafe or credential-bearing external URLs', async () => {
+  for (const attachedUrl of ['javascript:alert(1)', 'http://user:password@example.com/image.png']) {
+    await assert.rejects(
+      handleAssistantChat({
+        supabase: fakeSupabase(),
+        actorId: 'owner-id',
+        input: { message: 'استخدم هذا الرابط', attachedUrls: [attachedUrl] },
+      }),
+      (error) => error.status === 400,
+    );
   }
 });
 
@@ -133,32 +273,72 @@ test('undo shortcut creates a confirmation preview without calling Gemini', asyn
   }
 });
 
-test('Gemini provider errors identify timeout and invalid model configuration', async () => {
+test('Gemini retries transient failures and falls back to the configured backup model', async () => {
   const previousFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    error: { message: 'model not found' },
-  }), { status: 404 });
+  let fallbackCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (url.includes('primary-model')) {
+      return new Response(JSON.stringify({ error: { message: 'model not found' } }), { status: 404 });
+    }
+    fallbackCalls += 1;
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'fallback response' }] } }],
+    }), { status: 200 });
+  };
   try {
-    await assert.rejects(
-      requestGemini({ apiKey: 'key', model: 'missing-model', timeoutMs: 100, payload: {} }),
-      (error) => error.status === 503 && error.message.includes('GEMINI_MODEL'),
-    );
+    const fallbackResult = await requestGemini({
+      apiKey: 'key',
+      model: 'primary-model',
+      fallbackModel: 'backup-model',
+      timeoutMs: 100,
+      payload: {},
+    });
+    assert.equal(fallbackResult.candidates[0].content.parts[0].text, 'fallback response');
+    assert.equal(fallbackCalls, 1);
 
     globalThis.fetch = async () => new Response(JSON.stringify({
       error: { message: 'API key not valid. Please pass a valid API key.' },
     }), { status: 400 });
     await assert.rejects(
-      requestGemini({ apiKey: 'invalid-key', model: DEFAULT_GEMINI_MODEL, timeoutMs: 100, payload: {} }),
+      requestGemini({ apiKey: 'invalid-key', model: DEFAULT_GEMINI_MODEL, fallbackModel: 'backup-model', timeoutMs: 100, payload: {} }),
       (error) => error.status === 503 && error.message.includes('GEMINI_API_KEY'),
     );
 
-    globalThis.fetch = (_url, options) => new Promise((_resolve, reject) => {
-      options.signal.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), { once: true });
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts += 1;
+      if (attempts < 3) return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'retried' }] } }] }), { status: 200 });
+    };
+    const retryResult = await requestGemini({
+      apiKey: 'key',
+      model: 'primary-model',
+      fallbackModel: 'backup-model',
+      timeoutMs: 100,
+      payload: {},
     });
-    await assert.rejects(
-      requestGemini({ apiKey: 'key', model: 'slow-model', timeoutMs: 1, payload: {} }),
-      (error) => error.status === 504 && error.message.includes('مهلة'),
-    );
+    assert.equal(attempts, 3);
+    assert.equal(retryResult.candidates[0].content.parts[0].text, 'retried');
+
+    let timeoutAttempts = 0;
+    globalThis.fetch = (url, options) => {
+      if (url.includes('backup-model')) {
+        return Promise.resolve(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'fallback after timeout' }] } }] }), { status: 200 }));
+      }
+      timeoutAttempts += 1;
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), { once: true });
+      });
+    };
+    const timeoutResult = await requestGemini({
+      apiKey: 'key',
+      model: 'primary-model',
+      fallbackModel: 'backup-model',
+      timeoutMs: 1,
+      payload: {},
+    });
+    assert.equal(timeoutAttempts, 3);
+    assert.equal(timeoutResult.candidates[0].content.parts[0].text, 'fallback after timeout');
   } finally {
     globalThis.fetch = previousFetch;
   }

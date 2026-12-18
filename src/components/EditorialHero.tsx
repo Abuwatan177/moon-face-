@@ -27,7 +27,7 @@ export default function EditorialHero({ content, featuredImage, language }: { co
   let heroLink = '#products';
   try {
     const candidate = new URL(content.linkUrl || '');
-    if (candidate.protocol === 'https:') heroLink = candidate.href;
+    if (['https:', 'http:'].includes(candidate.protocol) && !candidate.username && !candidate.password) heroLink = candidate.href;
   } catch {
     // Keep the existing in-page destination when no safe external URL is configured.
   }

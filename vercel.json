@@ -16,6 +16,14 @@
       ]
     }
   ],
+  "functions": {
+    "api/admin/assistant/chat.js": {
+      "maxDuration": 280
+    },
+    "api/admin/assistant/confirm.js": {
+      "maxDuration": 90
+    }
+  },
   "rewrites": [
     {
       "source": "/(.*)",

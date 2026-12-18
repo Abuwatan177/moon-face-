@@ -108,6 +108,7 @@ using (public.is_store_owner());
 create table if not exists public.assistant_pending_actions (
   id uuid primary key default extensions.gen_random_uuid(),
   actor_id uuid not null references public.profiles(id) on delete cascade,
+  batch_id uuid,
   action_type text not null,
   payload jsonb not null,
   preview jsonb not null,
@@ -116,7 +117,10 @@ create table if not exists public.assistant_pending_actions (
   confirmed_at timestamptz,
   canceled_at timestamptz
 );
+alter table public.assistant_pending_actions add column if not exists batch_id uuid;
 create index if not exists assistant_pending_actor_created_idx on public.assistant_pending_actions(actor_id, created_at desc);
+create index if not exists assistant_pending_actor_batch_idx on public.assistant_pending_actions(actor_id, batch_id, created_at, id)
+where confirmed_at is null and canceled_at is null;
 alter table public.assistant_pending_actions enable row level security;
 
 insert into public.site_settings (key, section, value)
@@ -208,6 +212,86 @@ end;
 $$;
 revoke all on function public.assistant_apply_change(uuid, text, text, text, jsonb, jsonb) from public, anon, authenticated;
 grant execute on function public.assistant_apply_change(uuid, text, text, text, jsonb, jsonb) to service_role;
+
+create or replace function public.assistant_confirm_pending_batch(p_actor_id uuid, p_pending_ids uuid[])
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  pending_action record;
+  pending_count integer;
+  confirmed_count integer := 0;
+  previous_state jsonb;
+begin
+  if not exists (select 1 from public.profiles where id = p_actor_id and is_store_owner) then
+    raise exception 'Store owner access required' using errcode = '42501';
+  end if;
+  if p_pending_ids is null
+    or pg_catalog.cardinality(p_pending_ids) < 2
+    or pg_catalog.cardinality(p_pending_ids) > 50
+    or pg_catalog.cardinality(p_pending_ids) <> (
+      select pg_catalog.count(distinct requested.id) from pg_catalog.unnest(p_pending_ids) as requested(id)
+    ) then
+    raise exception 'Invalid assistant action batch' using errcode = '22023';
+  end if;
+
+  perform pending.id
+  from public.assistant_pending_actions as pending
+  where pending.actor_id = p_actor_id and pending.id = any(p_pending_ids)
+  for update;
+
+  select pg_catalog.count(*) into pending_count
+  from public.assistant_pending_actions as pending
+  where pending.actor_id = p_actor_id
+    and pending.id = any(p_pending_ids)
+    and pending.confirmed_at is null
+    and pending.canceled_at is null
+    and pending.expires_at > pg_catalog.now();
+  if pending_count <> pg_catalog.cardinality(p_pending_ids) then
+    raise exception 'One or more assistant previews are expired or unavailable' using errcode = 'P0001';
+  end if;
+
+  for pending_action in
+    select pending.*
+    from pg_catalog.unnest(p_pending_ids) with ordinality as requested(id, ordinal)
+    join public.assistant_pending_actions as pending on pending.id = requested.id
+    where pending.actor_id = p_actor_id
+    order by requested.ordinal
+  loop
+    if pending_action.action_type not in (
+      'create_product_draft', 'publish_product', 'update_product', 'attach_product_media',
+      'update_banner', 'update_site_setting'
+    ) then
+      raise exception 'Unsupported action in assistant batch' using errcode = 'P0001';
+    end if;
+    if pending_action.payload->>'targetTable' not in ('store_settings', 'site_settings')
+      or pending_action.payload->>'targetId' not in ('products', 'promo_bar', 'contact', 'sections', 'hero') then
+      raise exception 'Unsupported assistant batch target' using errcode = 'P0001';
+    end if;
+
+    previous_state := pending_action.payload->'expectedState';
+    if previous_state = 'null'::jsonb then previous_state := null; end if;
+    perform public.assistant_apply_change(
+      p_actor_id,
+      pending_action.action_type,
+      pending_action.payload->>'targetTable',
+      pending_action.payload->>'targetId',
+      previous_state,
+      pending_action.payload->'nextState'
+    );
+    update public.assistant_pending_actions
+      set confirmed_at = pg_catalog.now()
+      where id = pending_action.id and actor_id = p_actor_id;
+    confirmed_count := confirmed_count + 1;
+  end loop;
+
+  return pg_catalog.jsonb_build_object('confirmed_count', confirmed_count);
+end;
+$$;
+revoke all on function public.assistant_confirm_pending_batch(uuid, uuid[]) from public, anon, authenticated;
+grant execute on function public.assistant_confirm_pending_batch(uuid, uuid[]) to service_role;
 
 create or replace function public.assistant_undo_last_change(p_actor_id uuid, p_change_id bigint)
 returns jsonb

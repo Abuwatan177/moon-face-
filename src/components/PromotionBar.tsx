@@ -8,7 +8,7 @@ export default function PromotionBar({ settings }: { settings: SiteContent['prom
   let linkUrl = '';
   try {
     const candidate = new URL(settings.linkUrl);
-    if (candidate.protocol === 'https:') linkUrl = candidate.href;
+    if (['https:', 'http:'].includes(candidate.protocol) && !candidate.username && !candidate.password) linkUrl = candidate.href;
   } catch {
     linkUrl = '';
   }

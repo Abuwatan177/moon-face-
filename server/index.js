@@ -6,8 +6,8 @@ import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import sharp from 'sharp';
 import { handleAssistantChat } from './services/assistant.js';
-import { cancelAssistantAction, confirmAssistantAction, executeAssistantTool } from './services/assistantTools.js';
-import { getGeminiApiKey, getGeminiModel, transcribeGeminiAudio } from './services/geminiApi.js';
+import { cancelAssistantAction, confirmAssistantAction, confirmAssistantActions, executeAssistantTool } from './services/assistantTools.js';
+import { getGeminiApiKey, getGeminiFallbackModel, getGeminiModel, transcribeGeminiAudio } from './services/geminiApi.js';
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
 const { SUPABASE_SERVICE_ROLE_KEY, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY } = process.env;
@@ -122,12 +122,15 @@ app.use((request, response, next) => {
   if (request.method === 'OPTIONS') return response.sendStatus(204);
   next();
 });
-app.use(express.json({
-  limit: '24kb',
-  verify: (request, _response, buffer) => {
-    request.rawBody = Buffer.from(buffer);
-  },
-}));
+const captureRawBody = (request, _response, buffer) => {
+  request.rawBody = Buffer.from(buffer);
+};
+const parseDefaultJson = express.json({ limit: '24kb', verify: captureRawBody });
+const parseAssistantJson = express.json({ limit: '4mb', verify: captureRawBody });
+app.use((request, response, next) => {
+  const parser = request.path === '/api/admin/assistant/chat' ? parseAssistantJson : parseDefaultJson;
+  parser(request, response, next);
+});
 
 function sessionIdFrom(request) {
   const sessionId = request.get('x-cart-session');
@@ -957,7 +960,11 @@ app.post('/api/admin/assistant/chat', requireStoreOwnerMiddleware, async (reques
 app.post('/api/admin/assistant/confirm', requireStoreOwnerMiddleware, async (request, response, next) => {
   try {
     response.setHeader('Cache-Control', 'no-store');
-    response.json(await confirmAssistantAction(supabase, request.storeOwner.id, request.body?.id));
+    if (Array.isArray(request.body?.ids)) {
+      response.json(await confirmAssistantActions(supabase, request.storeOwner.id, request.body.ids));
+    } else {
+      response.json(await confirmAssistantAction(supabase, request.storeOwner.id, request.body?.id));
+    }
   } catch (error) {
     next(error);
   }
@@ -1018,6 +1025,7 @@ app.post('/api/admin/assistant/transcribe', requireStoreOwnerMiddleware, parseAs
     const text = await transcribeGeminiAudio({
       apiKey,
       model: getGeminiModel(),
+      fallbackModel: getGeminiFallbackModel(),
       audioType,
       audioBuffer: request.body,
     });
