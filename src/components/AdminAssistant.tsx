@@ -314,7 +314,7 @@ export default function AdminAssistant() {
     const text = message.trim().length ? message : 'يرجى مراجعة الوسائط المرفقة.';
     const history = messages
       .filter((item) => item.id !== 'welcome')
-      .slice(-4)
+      .slice(-6)
       .map((item) => ({ role: item.role === 'owner' ? 'user' as const : 'model' as const, text: item.text }));
     const urls = readyAttachments.map((item) => item.url!);
     const chunks = splitAssistantRequest(text, urls);
