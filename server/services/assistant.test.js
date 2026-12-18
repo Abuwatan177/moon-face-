@@ -79,9 +79,12 @@ test('assistant uses Gemini function calling and formats tool results without an
     assert.equal(url, `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`);
     assert.equal(options.headers['x-goog-api-key'], 'test-gemini-key');
     const request = JSON.parse(options.body);
-    assert.equal(request.tools[0].functionDeclarations.length, 11);
+    assert.equal(request.tools[0].functionDeclarations.length, 12);
     assert.equal(request.tools[0].functionDeclarations[0].name, 'get_store_summary');
     assert.equal(request.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
+    const searchTool = request.tools[0].functionDeclarations.find(({ name }) => name === 'search_products');
+    assert.equal(searchTool.parameters.required, undefined);
+    assert.equal(request.tools[0].functionDeclarations.find(({ name }) => name === 'list_products').name, 'list_products');
     assert.equal(request.generationConfig.maxOutputTokens, 4096);
     assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
     return new Response(JSON.stringify({
@@ -225,6 +228,72 @@ test('store image count is served directly without a Gemini key or model request
     globalThis.fetch = previousFetch;
     if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('simple product-count requests use the fast path', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = globalThis.fetch;
+  delete process.env.GEMINI_API_KEY;
+  globalThis.fetch = async () => { throw new Error('Gemini must not be called for a count-only request.'); };
+  try {
+    const result = await handleAssistantChat({
+      supabase: fakeSupabase([
+        { id: 1, name: 'منتج أول', status: 'published' },
+        { id: 2, name: 'منتج ثانٍ', status: 'published' },
+      ]),
+      actorId: 'owner-id',
+      input: { message: 'كم عدد المنتجات؟' },
+    });
+    assert.equal(result.reply, 'عدد المنتجات المنشورة: 2.');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('count plus all-products-and-prices requests bypass the count shortcut and list every product', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousModel = process.env.GEMINI_MODEL;
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  delete process.env.GEMINI_MODEL;
+  clearAssistantContextCache();
+  let requestCount = 0;
+  globalThis.fetch = async (_url, options) => {
+    requestCount += 1;
+    const request = JSON.parse(options.body);
+    assert.ok(request.contents.at(-1).parts[0].text.includes('اعطيني اسعارهم'));
+    assert.ok(request.systemInstruction.parts[0].text.includes('"اسعارهم"'));
+    return new Response(JSON.stringify({
+      candidates: [{
+        content: { role: 'model', parts: [{ functionCall: { name: 'list_products', args: {} } }] },
+      }],
+    }), { status: 200 });
+  };
+  try {
+    const result = await handleAssistantChat({
+      supabase: fakeSupabase([
+        { id: 1, name: 'حجاب وردي', category: 'حجاب', price: 20, stock: 3, status: 'published' },
+        { id: 2, name: 'فستان سهرة', category: 'فساتين', price: 75, stock: 1, status: 'draft' },
+        { id: 3, name: 'حقيبة', category: 'حقائب', price: 40, stock: 8, status: 'published' },
+      ]),
+      actorId: 'owner-id',
+      input: { message: 'كل المنتجات الموجودة بالمتجر الي عددهم 3 اعطيني اسعارهم' },
+    });
+    assert.equal(requestCount, 1);
+    assert.match(result.reply, /حجاب وردي — ₪20/);
+    assert.match(result.reply, /فستان سهرة — ₪75/);
+    assert.match(result.reply, /حقيبة — ₪40/);
+    assert.deepEqual(result.pending_actions, []);
+  } finally {
+    globalThis.fetch = previousFetch;
+    clearAssistantContextCache();
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+    if (previousModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = previousModel;
   }
 });
 

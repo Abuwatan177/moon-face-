@@ -32,7 +32,13 @@ export async function withAssistantDbTimeout(query, timeoutMs = ASSISTANT_DB_TIM
 
 const schemas = {
   get_store_summary: z.object({ period: z.enum(['7d', '30d', '90d']).default('30d') }).strict(),
-  search_products: z.object({ query: shortText(160) }).strict(),
+  search_products: z.object({
+    query: z.string().trim().max(160).nullish().transform((query) => query ?? ''),
+  }).strict(),
+  list_products: z.object({
+    status: z.enum(['draft', 'published']).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  }).strict(),
   list_categories: z.object({}).strict(),
   get_site_settings: z.object({ section: z.enum(['storefront']).optional() }).strict(),
   create_product_draft: z.object({
@@ -76,7 +82,8 @@ const schemas = {
 
 const toolDefinitions = [
   { name: 'get_store_summary', description: 'عرض ملخص المبيعات والطلبات والمخزون المنخفض للفترة المحددة.', parameters: { type: 'object', properties: { period: { type: 'string', enum: ['7d', '30d', '90d'] } }, required: ['period'], additionalProperties: false } },
-  { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false } },
+  { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف. اترك query فارغاً أو احذفه لعرض كل المنتجات.', parameters: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false } },
+  { name: 'list_products', description: 'عرض المنتجات مع الأسماء والأسعار والمخزون والحالة ومعرف التصنيف. استخدمها لطلبات كل المنتجات أو قوائم الأسعار؛ أضف status أو limit فقط عند طلبهما.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'published'] }, limit: { type: 'integer', minimum: 1, maximum: 500 } }, additionalProperties: false } },
   { name: 'list_categories', description: 'عرض التصنيفات المتاحة ومعرفاتها الحالية.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'get_site_settings', description: 'قراءة إعدادات المتجر الحالية.', parameters: { type: 'object', properties: { section: { type: 'string', enum: ['storefront'] } }, additionalProperties: false } },
   { name: 'create_product_draft', description: 'اقتراح إنشاء منتج جديد كمسودة؛ لا يتم الحفظ إلا بعد التأكيد.', parameters: { type: 'object', properties: { name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, image_urls: { type: 'array', items: { type: 'string' } }, video_url: { type: 'string' } }, required: ['name', 'price', 'description', 'category_id', 'stock', 'image_urls'], additionalProperties: false } },
@@ -112,6 +119,15 @@ const editableSettingsContext = {
   contact: 'whatsappNumber:string <=32, feedbackEmail:email or empty',
   sections: 'offersEnabled:boolean, tutorialsConfigured:boolean, reelsConfigured:boolean',
 };
+
+function isGenericProductListQuery(query) {
+  const normalized = String(query || '').normalize('NFKC').toLocaleLowerCase()
+    .replace(/[\u064B-\u065F\u0670ـ]/g, '')
+    .replace(/[،,؟?!؛:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /^(?:(?:اعرضلي|اعرض|اظهر|ارني|وريني|ورجيني|اعطيني|show|list|get|display|قائمة|سعر|[اأإآ]سعار(?:هم|ها)?)\s+)?(?:(?:كل|جميع|كافة|all|every)\s+)?(?:المنتجات?|products?)(?:\s+(?:كلها|كلهم|جميعها|all))?(?:\s+(?:الموجودة|الموجود))?(?:\s+(?:(?:في\s+)?(?:ب)?(?:ال)?متجر|in\s+(?:the\s+)?store))?(?:\s+(?:(?:و)?(?:[اأإآ]سعار(?:هم|ها)?|ال[اأإآ]سعار)|(?:and\s+)?prices?))?$/i.test(normalized);
+}
 
 const actionTypes = new Set([
   'create_product_draft',
@@ -262,6 +278,18 @@ function productById(catalog, id) {
   return catalog.findIndex((product) => Number(product.id) === id);
 }
 
+function assistantProductSummary(product) {
+  return {
+    id: product.id ?? null,
+    name: String(product.name || product.nameAr || ''),
+    price: product.price ?? null,
+    stock: Number.isInteger(product.stock) ? product.stock : null,
+    status: product.status || 'published',
+    category_id: product.category_id ?? product.category ?? null,
+    isArchived: Boolean(product.isArchived),
+  };
+}
+
 function undoPreview(change) {
   let before = change.new_state;
   let after = change.previous_state;
@@ -368,10 +396,19 @@ async function runTool(name, input, context) {
   }
   if (name === 'search_products') {
     const catalog = await loadCatalog(supabase);
-    const query = args.query.toLocaleLowerCase();
-    return catalog.filter((product) => [product.name, product.nameAr, product.description, product.category].some((value) => String(value || '').toLocaleLowerCase().includes(query)))
-      .slice(0, 30)
-      .map(({ id, name, nameAr, category, price, stock, status, isArchived }) => ({ id, name, nameAr, category, price, stock: Number.isInteger(stock) ? stock : null, status: status || 'published', isArchived: Boolean(isArchived) }));
+    const query = isGenericProductListQuery(args.query) ? '' : args.query.toLocaleLowerCase();
+    const matches = query
+      ? catalog.filter((product) => [product.name, product.nameAr, product.description, product.category, product.category_id]
+        .some((value) => String(value || '').toLocaleLowerCase().includes(query))).slice(0, 30)
+      : catalog;
+    return matches.map(assistantProductSummary);
+  }
+  if (name === 'list_products') {
+    const catalog = await loadCatalog(supabase);
+    const matches = args.status
+      ? catalog.filter((product) => (product.status || 'published') === args.status)
+      : catalog;
+    return (args.limit ? matches.slice(0, args.limit) : matches).map(assistantProductSummary);
   }
   if (name === 'list_categories') return categoryEntries(await loadCatalog(supabase));
   if (name === 'get_site_settings') {
