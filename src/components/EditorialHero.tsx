@@ -24,6 +24,13 @@ export default function EditorialHero({ content, featuredImage, language }: { co
   const title = activeLanguage === 'en'
     ? [text('heroLine1'), text('heroLine2'), text('heroLine3')].join(' ')
     : [content.titleLine1, content.titleLine2, content.titleLine3].filter(Boolean).join(' ');
+  let heroLink = '#products';
+  try {
+    const candidate = new URL(content.linkUrl || '');
+    if (candidate.protocol === 'https:') heroLink = candidate.href;
+  } catch {
+    // Keep the existing in-page destination when no safe external URL is configured.
+  }
 
   return (
     <section id="home" className="relative isolate flex min-h-[78svh] items-center overflow-hidden bg-[#575940] text-[#f6f3e8]" dir={activeLanguage === 'en' ? 'ltr' : 'rtl'}>
@@ -48,7 +55,7 @@ export default function EditorialHero({ content, featuredImage, language }: { co
           </p>
         </motion.div>
       </div>
-      <a href="#products" className="pointer-events-auto absolute bottom-8 left-1/2 z-[4] inline-flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-center gap-3 rounded-full border border-white/40 bg-[#373126]/45 px-6 py-3 text-base font-semibold text-[#fffdf5] shadow-sm backdrop-blur-sm transition-all hover:border-[#d4d2b5] hover:bg-[#373126]/60 sm:bottom-10 lg:bottom-12">
+      <a href={heroLink} target={heroLink === '#products' ? undefined : '_blank'} rel={heroLink === '#products' ? undefined : 'noreferrer'} className="pointer-events-auto absolute bottom-8 left-1/2 z-[4] inline-flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-center gap-3 rounded-full border border-white/40 bg-[#373126]/45 px-6 py-3 text-base font-semibold text-[#fffdf5] shadow-sm backdrop-blur-sm transition-all hover:border-[#d4d2b5] hover:bg-[#373126]/60 sm:bottom-10 lg:bottom-12">
         <span className="truncate">{activeLanguage === 'ar' ? content.primaryButton || 'اكتشفي التشكيلة' : text('heroPrimary')}</span>
         {activeLanguage === 'ar' ? <ArrowDownRight size={17} /> : <ArrowUpLeft size={17} />}
       </a>

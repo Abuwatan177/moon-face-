@@ -5,6 +5,9 @@ import { createClient } from '@supabase/supabase-js';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import sharp from 'sharp';
+import { handleAssistantChat } from './services/assistant.js';
+import { cancelAssistantAction, confirmAssistantAction, executeAssistantTool } from './services/assistantTools.js';
+import { getGeminiApiKey, getGeminiModel, transcribeGeminiAudio } from './services/geminiApi.js';
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
 const { SUPABASE_SERVICE_ROLE_KEY, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY } = process.env;
@@ -72,7 +75,9 @@ const cartSessionWriteTimes = new Map();
 const recentErrorLogs = new Map();
 const errorLogCooldownMs = 60_000;
 const allowedOrigins = new Set([
-  ...(process.env.CORS_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173').split(',').map((origin) => origin.trim()),
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  ...(process.env.CORS_ORIGIN || '').split(',').map((origin) => origin.trim()).filter(Boolean),
   'https://moon-face.com',
   'https://www.moon-face.com',
 ]);
@@ -151,6 +156,18 @@ async function requireStoreOwner(request) {
   if (profileError) throw profileError;
   if (!profile?.is_store_owner) throw Object.assign(new Error('Store owner access required.'), { status: 403 });
   return data.user;
+}
+
+async function requireStoreOwnerMiddleware(request, response, next) {
+  try {
+    request.storeOwner = await requireStoreOwner(request);
+    next();
+  } catch (error) {
+    const status = Number(error?.status);
+    if (status === 401 || status === 403) return response.status(status).json({ error: error.message });
+    logLimitedError('admin-assistant-auth', 'Could not verify assistant authorization:', error?.name || 'Unknown error');
+    response.status(503).json({ error: 'تعذر التحقق من صلاحية حساب الإدارة.' });
+  }
 }
 
 function cleanCartItems(items) {
@@ -898,6 +915,94 @@ const runUnusedMediaCleanup = async (request, response) => {
 };
 app.get('/api/cron/cleanup-unused-media', runUnusedMediaCleanup);
 app.post('/api/cron/cleanup-unused-media', runUnusedMediaCleanup);
+
+app.post('/api/admin/assistant/chat', requireStoreOwnerMiddleware, async (request, response, next) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json(await handleAssistantChat({
+      supabase,
+      actorId: request.storeOwner.id,
+      input: request.body,
+    }));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/assistant/confirm', requireStoreOwnerMiddleware, async (request, response, next) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json(await confirmAssistantAction(supabase, request.storeOwner.id, request.body?.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/assistant/cancel', requireStoreOwnerMiddleware, async (request, response, next) => {
+  try {
+    response.json(await cancelAssistantAction(supabase, request.storeOwner.id, request.body?.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/assistant/undo', requireStoreOwnerMiddleware, async (request, response, next) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store');
+    response.json(await executeAssistantTool('undo_last_change', {}, {
+      supabase,
+      actorId: request.storeOwner.id,
+    }));
+  } catch (error) {
+    next(error);
+  }
+});
+
+const parseAssistantAudio = express.raw({ type: 'audio/*', limit: '10mb' });
+function parseAssistantAudioBody(request, response, next) {
+  parseAssistantAudio(request, response, (error) => {
+    if (Number(error?.status) === 413) return response.status(413).json({ error: 'حجم التسجيل الصوتي كبير جداً. سجّل مقطعاً أقصر.' });
+    if (error) return next(error);
+    next();
+  });
+}
+
+app.post('/api/admin/assistant/transcribe', requireStoreOwnerMiddleware, parseAssistantAudioBody, async (request, response) => {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return response.status(503).json({ error: 'مفتاح Gemini غير مضبوط على الخادم. أضف GEMINI_API_KEY إلى ملف .env أو .env.server ثم أعد تشغيل الخادم.' });
+  if (!Buffer.isBuffer(request.body) || request.body.length < 1) {
+    return response.status(400).json({ error: 'لم يصل تسجيل صوتي صالح.' });
+  }
+
+  try {
+    const requestedAudioType = (request.get('content-type') || 'audio/webm').split(';', 1)[0].trim().toLowerCase();
+    const audioType = requestedAudioType === 'audio/x-wav' ? 'audio/wav' : requestedAudioType;
+    const supportedAudioTypes = new Set([
+      'audio/aac',
+      'audio/flac',
+      'audio/mp4',
+      'audio/mpeg',
+      'audio/ogg',
+      'audio/wav',
+      'audio/webm',
+    ]);
+    if (!supportedAudioTypes.has(audioType)) {
+      return response.status(415).json({ error: 'صيغة التسجيل الصوتي غير مدعومة. استخدم تسجيلاً بصيغة WebM أو MP4 أو WAV.' });
+    }
+
+    const text = await transcribeGeminiAudio({
+      apiKey,
+      model: getGeminiModel(),
+      audioType,
+      audioBuffer: request.body,
+    });
+    response.setHeader('Cache-Control', 'no-store');
+    response.json({ text });
+  } catch (error) {
+    logLimitedError('assistant-transcription', 'Audio transcription request failed:', error?.name || 'Unknown error');
+    response.status(Number(error?.status) || 502).json({ error: 'تعذر تحويل التسجيل إلى نص. جرّب التسجيل مرة أخرى.' });
+  }
+});
 
 app.post('/api/admin/notifications', async (request, response, next) => {
   try {

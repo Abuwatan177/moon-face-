@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { lazy, Suspense, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Archive, Check, ChevronDown, ChevronUp, Download, Eye, GripVertical, ImagePlus, LoaderCircle, Megaphone, Plus, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import type { Product } from '../data/products';
@@ -31,8 +31,9 @@ type Order = {
 type Tab = 'products' | 'orders' | 'activity' | 'settings' | 'loyalty' | 'wheel' | 'archive' | 'notifications';
 type OwnerActivity = Awaited<ReturnType<typeof loadOwnerActivity>>;
 const productBadgeOptions = ['', 'جديد', 'الأكثر مبيعًا', 'مميز', 'حصري', 'عرض خاص', 'الأكثر طلبًا'];
+const AdminAssistant = lazy(() => import('./AdminAssistant'));
 export default function AdminPanel({ products, onSave, siteContent, onSaveSiteContent, open, onOpenChange, embedded = false }: { products: Product[]; onSave: (products: Product[]) => Promise<void>; siteContent: SiteContent; onSaveSiteContent: (content: SiteContent) => Promise<void>; open?: boolean; onOpenChange?: (open: boolean) => void; embedded?: boolean; }) {
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
   const [internalOpen, setInternalOpen] = useState(false);
   const isOpen = open ?? internalOpen;
   const setOpen = (next: boolean) => {
@@ -213,10 +214,11 @@ const save = async (productsToSave?: Product[]) => {
     setOpen(false);
   };  return (
     <>
-      {profile?.is_store_owner && (
+      {profile?.is_store_owner && user && (
         embedded ? (
           <div className="space-y-5 rounded-2xl border border-[#d3d4bf] bg-white p-4 shadow-sm">
             <h2 className="text-2xl font-bold">لوحة الإدارة</h2>
+            <Suspense fallback={null}><AdminAssistant /></Suspense>
             {saveError && <p className="text-sm text-red-600 mb-4">{saveError}</p>}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-6">
               <button onClick={() => setTab('products')} className={`py-3 rounded-xl font-semibold transition-all ${tab === 'products' ? 'bg-[#3B2A22] text-white' : 'bg-white'}`}>المنتجات</button>

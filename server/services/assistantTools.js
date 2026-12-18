@@ -1,0 +1,420 @@
+import { z } from 'zod';
+
+const httpsUrl = z.string().url().max(2048).refine((value) => new URL(value).protocol === 'https:', 'يجب استخدام رابط HTTPS.');
+const shortText = (max) => z.string().trim().min(1).max(max);
+
+const schemas = {
+  get_store_summary: z.object({ period: z.enum(['7d', '30d', '90d']).default('30d') }).strict(),
+  search_products: z.object({ query: shortText(160) }).strict(),
+  list_categories: z.object({}).strict(),
+  get_site_settings: z.object({ section: z.enum(['storefront']).optional() }).strict(),
+  create_product_draft: z.object({
+    name: shortText(160),
+    price: z.number().finite().min(0).max(10_000_000),
+    description: z.string().trim().max(4000).default(''),
+    category_id: shortText(160),
+    stock: z.number().int().min(0).max(1_000_000),
+    image_urls: z.array(httpsUrl).min(1).max(12),
+    video_url: httpsUrl.optional(),
+  }).strict(),
+  publish_product: z.object({ product_id: z.number().int().positive() }).strict(),
+  update_product: z.object({
+    product_id: z.number().int().positive(),
+    name: shortText(160).optional(),
+    price: z.number().finite().min(0).max(10_000_000).optional(),
+    description: z.string().trim().max(4000).optional(),
+    category_id: shortText(160).optional(),
+    stock: z.number().int().min(0).max(1_000_000).optional(),
+    is_active: z.boolean().optional(),
+  }).strict().refine((data) => Object.keys(data).some((key) => key !== 'product_id'), 'أدخل حقلاً واحداً على الأقل للتعديل.'),
+  attach_product_media: z.object({
+    product_id: z.number().int().positive(),
+    media_urls: z.array(httpsUrl).min(1).max(12),
+    set_main_url: httpsUrl.optional(),
+  }).strict(),
+  update_banner: z.object({
+    slot: z.enum(['hero']),
+    media_url: httpsUrl,
+    media_type: z.enum(['image', 'video']),
+    link_url: httpsUrl.optional(),
+    headline: z.string().trim().max(180).optional(),
+    subheadline: z.string().trim().max(500).optional(),
+  }).strict(),
+  update_site_setting: z.object({
+    key: z.enum(['promo_bar', 'contact', 'sections']),
+    value: z.unknown(),
+  }).strict(),
+  undo_last_change: z.object({}).strict(),
+};
+
+const toolDefinitions = [
+  { name: 'get_store_summary', description: 'عرض ملخص المبيعات والطلبات والمخزون المنخفض للفترة المحددة.', parameters: { type: 'object', properties: { period: { type: 'string', enum: ['7d', '30d', '90d'] } }, required: ['period'], additionalProperties: false } },
+  { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false } },
+  { name: 'list_categories', description: 'عرض التصنيفات المتاحة ومعرفاتها الحالية.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'get_site_settings', description: 'قراءة إعدادات المتجر الحالية.', parameters: { type: 'object', properties: { section: { type: 'string', enum: ['storefront'] } }, additionalProperties: false } },
+  { name: 'create_product_draft', description: 'اقتراح إنشاء منتج جديد كمسودة؛ لا يتم الحفظ إلا بعد التأكيد.', parameters: { type: 'object', properties: { name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, image_urls: { type: 'array', items: { type: 'string' } }, video_url: { type: 'string' } }, required: ['name', 'price', 'description', 'category_id', 'stock', 'image_urls'], additionalProperties: false } },
+  { name: 'publish_product', description: 'اقتراح نشر مسودة منتج بعد معاينة التغيير.', parameters: { type: 'object', properties: { product_id: { type: 'integer' } }, required: ['product_id'], additionalProperties: false } },
+  { name: 'update_product', description: 'اقتراح تعديل منتج؛ لا يتم التغيير قبل التأكيد.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, is_active: { type: 'boolean' } }, required: ['product_id'], additionalProperties: false } },
+  { name: 'attach_product_media', description: 'اقتراح إرفاق صور أو فيديو إلى منتج.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, media_urls: { type: 'array', items: { type: 'string' } }, set_main_url: { type: 'string' } }, required: ['product_id', 'media_urls'], additionalProperties: false } },
+  { name: 'update_banner', description: 'اقتراح تحديث صورة/فيديو ومحتوى بانر الواجهة الرئيسية.', parameters: { type: 'object', properties: { slot: { type: 'string', enum: ['hero'] }, media_url: { type: 'string' }, media_type: { type: 'string', enum: ['image', 'video'] }, link_url: { type: 'string' }, headline: { type: 'string' }, subheadline: { type: 'string' } }, required: ['slot', 'media_url', 'media_type'], additionalProperties: false } },
+  { name: 'update_site_setting', description: 'اقتراح تعديل إعداد storefront مسموح به فقط.', parameters: { type: 'object', properties: { key: { type: 'string', enum: ['promo_bar', 'contact', 'sections'] }, value: { type: 'object' } }, required: ['key', 'value'], additionalProperties: false } },
+  { name: 'undo_last_change', description: 'اقتراح التراجع عن آخر تعديل مسجل؛ يتطلب تأكيداً.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+];
+
+const settingSchemas = {
+  promo_bar: z.object({
+    enabled: z.boolean(),
+    text: z.string().trim().max(240),
+    backgroundColor: z.string().regex(/^#[0-9a-f]{6}$/i),
+    textColor: z.string().regex(/^#[0-9a-f]{6}$/i),
+    linkUrl: z.union([z.literal(''), httpsUrl]),
+  }).strict(),
+  contact: z.object({
+    whatsappNumber: z.string().trim().max(32),
+    feedbackEmail: z.union([z.literal(''), z.string().email().max(254)]),
+  }).strict(),
+  sections: z.object({
+    offersEnabled: z.boolean(),
+    tutorialsConfigured: z.boolean(),
+    reelsConfigured: z.boolean(),
+  }).strict(),
+};
+
+const actionTypes = new Set([
+  'create_product_draft',
+  'publish_product',
+  'update_product',
+  'attach_product_media',
+  'update_banner',
+  'update_site_setting',
+  'undo_last_change',
+]);
+
+async function loadCatalog(supabase) {
+  const { data, error } = await supabase.from('store_settings').select('value').eq('key', 'products').maybeSingle();
+  if (error) throw error;
+  return Array.isArray(data?.value) ? data.value : [];
+}
+
+function categoryEntries(catalog) {
+  const names = [...new Set(catalog.map((product) => String(product.category || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  return names.map((name) => ({ id: name, name }));
+}
+
+async function loadSiteSettings(supabase) {
+  const [{ data, error }, { data: contentRow, error: contentError }] = await Promise.all([
+    supabase.from('site_settings').select('key,section,value,updated_at').eq('section', 'storefront').order('key'),
+    supabase.from('store_settings').select('value').eq('key', 'site_content').maybeSingle(),
+  ]);
+  if (error) throw error;
+  if (contentError) throw contentError;
+  const stored = new Map((data || []).map((row) => [row.key, row]));
+  const legacy = contentRow?.value || {};
+  const defaults = {
+    promo_bar: { enabled: false, text: '', backgroundColor: '#563C2E', textColor: '#FFFFFF', linkUrl: '' },
+    contact: { whatsappNumber: legacy.whatsappNumber || '', feedbackEmail: legacy.feedbackEmail || '' },
+    sections: {
+      offersEnabled: legacy.offersEnabledConfigured ? legacy.offersEnabled === true : true,
+      tutorialsConfigured: legacy.tutorialsConfigured === true,
+      reelsConfigured: legacy.reelsConfigured === true,
+    },
+    hero: legacy.hero || {},
+  };
+  return Object.entries(defaults).map(([key, fallback]) => {
+    const row = stored.get(key);
+    return { key, section: 'storefront', value: row?.value ?? fallback, updated_at: row?.updated_at || null };
+  });
+}
+
+async function persistPending(supabase, actorId, actionType, payload, preview) {
+  const { error: cleanupError } = await supabase.from('assistant_pending_actions').delete().lt('expires_at', new Date().toISOString());
+  if (cleanupError) throw cleanupError;
+  const { data, error } = await supabase.from('assistant_pending_actions').insert({
+    actor_id: actorId,
+    action_type: actionType,
+    payload,
+    preview,
+  }).select('id,expires_at').single();
+  if (error) throw error;
+  return { id: data.id, type: actionType, preview, expires_at: data.expires_at };
+}
+
+function productById(catalog, id) {
+  return catalog.findIndex((product) => Number(product.id) === id);
+}
+
+function undoPreview(change) {
+  let before = change.new_state;
+  let after = change.previous_state;
+  if (change.target_table === 'store_settings' && Array.isArray(before) && Array.isArray(after)) {
+    const ids = new Set([...before, ...after].map((product) => Number(product.id)));
+    const changedId = [...ids].find((id) => {
+      const current = before.find((product) => Number(product.id) === id);
+      const previous = after.find((product) => Number(product.id) === id);
+      return JSON.stringify(current) !== JSON.stringify(previous);
+    });
+    before = before.find((product) => Number(product.id) === changedId) || {};
+    after = after.find((product) => Number(product.id) === changedId) || {};
+  }
+  return {
+    title: 'التراجع عن آخر تعديل',
+    action: change.action_type,
+    target: change.target_id,
+    changed_at: change.created_at,
+    before,
+    after,
+  };
+}
+
+function assertCategoryExists(catalog, categoryId) {
+  if (!categoryEntries(catalog).some((category) => category.id === categoryId)) {
+    throw new Error('التصنيف غير موجود. اعرض التصنيفات الحالية واختر معرفاً منها.');
+  }
+}
+
+async function createCatalogPending(supabase, actorId, actionType, makeNext, preview) {
+  const previous = await loadCatalog(supabase);
+  const next = makeNext(previous);
+  const pendingAction = await persistPending(supabase, actorId, actionType, {
+    targetTable: 'store_settings',
+    targetId: 'products',
+    expectedState: previous,
+    nextState: next,
+  }, preview);
+  return { pending_action: pendingAction };
+}
+
+async function createSettingPending(supabase, actorId, actionType, key, nextValue, preview) {
+  const { data, error } = await supabase.from('site_settings').select('section,value').eq('key', key).maybeSingle();
+  if (error) throw error;
+  const previous = data ? { section: data.section, value: data.value } : null;
+  const next = { section: 'storefront', value: nextValue };
+  const pendingAction = await persistPending(supabase, actorId, actionType, {
+    targetTable: 'site_settings',
+    targetId: key,
+    expectedState: previous,
+    nextState: next,
+  }, preview);
+  return { pending_action: pendingAction };
+}
+
+async function runTool(name, input, { supabase, actorId }) {
+  const args = schemas[name]?.parse(input);
+  if (!args) throw new Error('الأداة المطلوبة غير متاحة.');
+  if (name === 'get_store_summary') {
+    const days = Number(args.period.slice(0, -1)) * (args.period.endsWith('d') ? 1 : 7);
+    const since = new Date(Date.now() - days * 86_400_000).toISOString();
+    const catalogPromise = loadCatalog(supabase);
+    const rows = [];
+    for (let offset = 0; ; offset += 1000) {
+      const { data, error } = await supabase.from('orders').select('status,products_total,created_at,order_total:payload->>total')
+        .gte('created_at', since).order('created_at', { ascending: true }).range(offset, offset + 999);
+      if (error) throw error;
+      rows.push(...(data || []));
+      if (!data || data.length < 1000) break;
+      if (rows.length >= 100_000) throw new Error('عدد الطلبات كبير جداً لإعداد ملخص دقيق لهذه الفترة.');
+    }
+    const catalog = await catalogPromise;
+    const completed = rows.filter((order) => order.status === 'delivered');
+    const sales = completed.reduce((sum, order) => sum + Number(order.order_total ?? order.products_total ?? 0), 0);
+    const lowStock = catalog.filter((product) => product.isArchived !== true && product.status !== 'draft'
+      && Number.isInteger(product.stock) && product.stock <= 5).length;
+    return { period: args.period, sales: Math.round(sales * 100) / 100, delivered_order_count: completed.length, order_count: rows.length, low_stock_count: lowStock, low_stock_threshold: 5 };
+  }
+  if (name === 'search_products') {
+    const catalog = await loadCatalog(supabase);
+    const query = args.query.toLocaleLowerCase();
+    return catalog.filter((product) => [product.name, product.nameAr, product.description, product.category].some((value) => String(value || '').toLocaleLowerCase().includes(query)))
+      .slice(0, 30)
+      .map(({ id, name, nameAr, category, price, stock, status, isArchived }) => ({ id, name, nameAr, category, price, stock: Number.isInteger(stock) ? stock : null, status: status || 'published', isArchived: Boolean(isArchived) }));
+  }
+  if (name === 'list_categories') return categoryEntries(await loadCatalog(supabase));
+  if (name === 'get_site_settings') {
+    const rows = await loadSiteSettings(supabase);
+    return args.section ? rows.filter((row) => row.section === args.section) : rows;
+  }
+  if (name === 'create_product_draft') {
+    const catalog = await loadCatalog(supabase);
+    assertCategoryExists(catalog, args.category_id);
+    const id = Math.max(0, ...catalog.map((product) => Number(product.id) || 0)) + 1;
+    const media = args.image_urls.map((url) => ({ type: 'image', url }));
+    if (args.video_url) media.push({ type: 'video', url: args.video_url });
+    const product = {
+      id, name: args.name, nameAr: args.name, category: args.category_id, description: args.description,
+      price: args.price, originalPrice: args.price, stock: args.stock, status: 'draft',
+      colorName: '', rating: 0, reviews: 0, badge: '', image: args.image_urls[0],
+      images: args.image_urls.map((img) => ({ color: '', img })), media, sizes: [], colors: [],
+    };
+    const pending = await createCatalogPending(supabase, actorId, name, (current) => {
+      if (current.some((item) => Number(item.id) === id)) throw new Error('تغيرت قائمة المنتجات. أعد المحاولة.');
+      return [...current, product];
+    }, { title: 'مسودة منتج جديدة', product });
+    return pending;
+  }
+  if (name === 'publish_product' || name === 'update_product' || name === 'attach_product_media') {
+    const catalog = await loadCatalog(supabase);
+    const index = productById(catalog, args.product_id);
+    if (index < 0) throw new Error('لم يتم العثور على المنتج.');
+    const before = catalog[index];
+    let after;
+    let previewTitle;
+    if (name === 'publish_product') {
+      if (before.isArchived) throw new Error('لا يمكن نشر منتج مؤرشف؛ استعده من لوحة الإدارة أولاً.');
+      if (before.status === 'published') throw new Error('المنتج منشور بالفعل.');
+      after = { ...before, status: 'published' };
+      previewTitle = 'نشر المنتج';
+    } else if (name === 'update_product') {
+      if (args.category_id) assertCategoryExists(catalog, args.category_id);
+      after = { ...before };
+      if (args.name !== undefined) { after.name = args.name; after.nameAr = args.name; }
+      if (args.price !== undefined) after.price = args.price;
+      if (args.description !== undefined) after.description = args.description;
+      if (args.category_id !== undefined) after.category = args.category_id;
+      if (args.stock !== undefined) after.stock = args.stock;
+      if (args.is_active !== undefined) after.status = args.is_active ? 'published' : 'draft';
+      previewTitle = 'تعديل بيانات المنتج';
+    } else {
+      const currentMedia = Array.isArray(before.media) ? before.media : [];
+      const currentImages = Array.isArray(before.images) ? before.images : [];
+      if (args.set_main_url && !args.media_urls.includes(args.set_main_url)
+        && before.image !== args.set_main_url
+        && !currentImages.some((image) => image.img === args.set_main_url)) {
+        throw new Error('يجب اختيار الصورة الرئيسية من وسائط المنتج الحالية أو المرفقة.');
+      }
+      const newMedia = args.media_urls.map((url) => ({ type: /\.(mp4|webm|mov|ogv|m4v)(?:[?#]|$)/i.test(url) ? 'video' : 'image', url }));
+      after = { ...before, media: [...currentMedia, ...newMedia] };
+      if (args.set_main_url) {
+        after.image = args.set_main_url;
+        after.images = [{ color: '', img: args.set_main_url }, ...currentImages.filter((image) => image.img !== args.set_main_url)];
+      }
+      previewTitle = 'إرفاق وسائط بالمنتج';
+    }
+    const next = [...catalog];
+    next[index] = after;
+    const pendingAction = await persistPending(supabase, actorId, name, {
+      targetTable: 'store_settings', targetId: 'products', expectedState: catalog, nextState: next,
+    }, { title: previewTitle, before, after });
+    return { pending_action: pendingAction };
+  }
+  if (name === 'update_banner') {
+    const settings = await loadSiteSettings(supabase);
+    const row = settings.find((setting) => setting.key === 'hero');
+    const currentHero = row?.value || {};
+    const nextHero = {
+      ...currentHero,
+      media: [{ type: args.media_type, url: args.media_url }],
+      image: args.media_type === 'image' ? args.media_url : '',
+      ...(args.link_url !== undefined ? { linkUrl: args.link_url } : {}),
+      ...(args.headline !== undefined ? { titleLine1: args.headline } : {}),
+      ...(args.subheadline !== undefined ? { description: args.subheadline } : {}),
+    };
+    return createSettingPending(supabase, actorId, name, 'hero', nextHero, { title: 'تحديث بانر الواجهة', before: currentHero, after: nextHero });
+  }
+  if (name === 'update_site_setting') {
+    const value = settingSchemas[args.key].parse(args.value);
+    const current = (await loadSiteSettings(supabase)).find((setting) => setting.key === args.key)?.value;
+    return createSettingPending(supabase, actorId, name, args.key, value, {
+      title: 'تحديث إعدادات المتجر', key: args.key, before: current, after: value,
+    });
+  }
+  if (name === 'undo_last_change') {
+    const { data: latest, error } = await supabase.from('change_logs')
+      .select('id,action_type,target_table,target_id,previous_state,new_state,created_at')
+      .eq('actor_id', actorId).is('undone_at', null).neq('action_type', 'undo')
+      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1).maybeSingle();
+    if (error) throw error;
+    if (!latest) return { message: 'لا يوجد تغيير سابق يمكن التراجع عنه.' };
+    return {
+      pending_action: await persistPending(supabase, actorId, name, { changeId: latest.id }, undoPreview(latest)),
+    };
+  }
+  throw new Error('الأداة المطلوبة غير متاحة.');
+}
+
+export async function executeAssistantTool(name, rawInput, context) {
+  const parsed = schemas[name]?.safeParse(rawInput);
+  if (!parsed?.success) {
+    const error = parsed?.error?.issues?.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('؛ ') || 'مدخلات غير صالحة.';
+    throw Object.assign(new Error(error), { status: 400 });
+  }
+  try {
+    return await runTool(name, parsed.data, context);
+  } catch (error) {
+    if (error instanceof z.ZodError) throw Object.assign(new Error(error.issues.map((issue) => issue.message).join('؛ ')), { status: 400 });
+    throw error;
+  }
+}
+
+export async function confirmAssistantAction(supabase, actorId, pendingId) {
+  const parsedIdResult = z.string().uuid().safeParse(pendingId);
+  if (!parsedIdResult.success) throw Object.assign(new Error('معرف المعاينة غير صالح.'), { status: 400 });
+  const parsedId = parsedIdResult.data;
+  const { data: pending, error } = await supabase.from('assistant_pending_actions')
+    .select('id,actor_id,action_type,payload,preview,expires_at,confirmed_at,canceled_at')
+    .eq('id', parsedId).eq('actor_id', actorId).maybeSingle();
+  if (error) throw error;
+  if (!pending || pending.confirmed_at || pending.canceled_at || new Date(pending.expires_at).getTime() <= Date.now()) {
+    throw Object.assign(new Error('انتهت صلاحية المعاينة أو لم تعد متاحة. أعد إرسال الطلب.'), { status: 409 });
+  }
+  if (!actionTypes.has(pending.action_type)) throw new Error('نوع الإجراء غير مسموح.');
+  if (pending.action_type === 'undo_last_change') {
+    const { data, error: undoError } = await supabase.rpc('assistant_undo_last_change', {
+      p_actor_id: actorId,
+      p_change_id: pending.payload.changeId,
+    });
+    if (undoError) throw undoError;
+    if (!data) throw Object.assign(new Error('لا يوجد تغيير سابق يمكن التراجع عنه.'), { status: 409 });
+  } else {
+    const { targetTable, targetId, expectedState, nextState } = pending.payload;
+    if (!['store_settings', 'site_settings'].includes(targetTable) || !['products', 'promo_bar', 'contact', 'sections', 'hero'].includes(targetId)) {
+      throw new Error('وجهة التغيير غير مسموحة.');
+    }
+    const { error: applyError } = await supabase.rpc('assistant_apply_change', {
+      p_actor_id: actorId,
+      p_action_type: pending.action_type,
+      p_target_table: targetTable,
+      p_target_id: targetId,
+      p_previous_state: expectedState,
+      p_new_state: nextState,
+    });
+    if (applyError) {
+      if (applyError.code === '40001') throw Object.assign(new Error('تغيرت بيانات المتجر منذ إنشاء المعاينة. أعد إرسال الطلب لمراجعة أحدث البيانات.'), { status: 409 });
+      throw applyError;
+    }
+  }
+  const { error: consumeError } = await supabase.from('assistant_pending_actions')
+    .update({ confirmed_at: new Date().toISOString() }).eq('id', parsedId).eq('actor_id', actorId).is('confirmed_at', null).is('canceled_at', null);
+  if (consumeError) throw consumeError;
+  return { ok: true, preview: pending.preview };
+}
+
+export async function cancelAssistantAction(supabase, actorId, pendingId) {
+  const parsedIdResult = z.string().uuid().safeParse(pendingId);
+  if (!parsedIdResult.success) throw Object.assign(new Error('معرف المعاينة غير صالح.'), { status: 400 });
+  const parsedId = parsedIdResult.data;
+  const { data, error } = await supabase.from('assistant_pending_actions')
+    .update({ canceled_at: new Date().toISOString() })
+    .eq('id', parsedId).eq('actor_id', actorId).is('confirmed_at', null).is('canceled_at', null)
+    .select('id').maybeSingle();
+  if (error) throw error;
+  if (!data) throw Object.assign(new Error('المعاينة غير موجودة أو انتهت صلاحيتها.'), { status: 404 });
+  return { ok: true };
+}
+
+export async function getAssistantContext(supabase) {
+  const [catalog, settings] = await Promise.all([loadCatalog(supabase), loadSiteSettings(supabase)]);
+  return {
+    categories: categoryEntries(catalog),
+    editable_settings: {
+      promo_bar: 'enabled:boolean, text:string <=240, backgroundColor:#RRGGBB, textColor:#RRGGBB, linkUrl:HTTPS URL or empty',
+      contact: 'whatsappNumber:string <=32, feedbackEmail:email or empty',
+      sections: 'offersEnabled:boolean, tutorialsConfigured:boolean, reelsConfigured:boolean',
+    },
+    settings,
+  };
+}
+
+export const assistantToolDefinitions = toolDefinitions.map((tool) => ({
+  type: 'function',
+  function: tool,
+}));

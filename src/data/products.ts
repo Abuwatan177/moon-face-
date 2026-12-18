@@ -4,6 +4,8 @@ export type Product = {
   nameAr: string;
   category: string;
   description?: string;
+  status?: 'draft' | 'published';
+  stock?: number;
   isArchived?: boolean;
   productType?: string;
   displayOrder?: number;

@@ -149,6 +149,11 @@ function invalidateReadCachePrefix(prefix: string) {
   keys.forEach((key) => { if (key.startsWith(prefix)) invalidateReadCache(key); });
 }
 
+export function invalidateAssistantStoreCaches() {
+  invalidateReadCache('products:public');
+  invalidateReadCache('settings:site-content');
+}
+
 function cachedRead<T>(key: string, load: () => Promise<T>, ttl = READ_CACHE_TTL_MS): Promise<T> {
   const now = Date.now();
   const cached = readCache.get(key);
@@ -321,11 +326,14 @@ export async function saveProducts(products: Product[]) {
   const existing = await readProductCatalog();
   const active = products.map((product, displayOrder) => ({ ...sanitizeProductImages(product), isArchived: false, displayOrder }));
   const activeIds = new Set(active.map((product) => product.id));
+  const drafts = existing
+    .filter((product) => product.status === 'draft' && product.isArchived !== true && !activeIds.has(product.id))
+    .map((product) => ({ ...sanitizeProductImages(product), isArchived: false }));
   const archived = existing
-    .filter((product) => !activeIds.has(product.id))
+    .filter((product) => product.status !== 'draft' && !activeIds.has(product.id))
     .map((product) => ({ ...sanitizeProductImages(product), isArchived: true }));
-  const saved = await writeProductCatalog([...active, ...archived]);
-  const activeProducts = saved.filter((product) => product.isArchived !== true);
+  const saved = await writeProductCatalog([...active, ...drafts, ...archived]);
+  const activeProducts = saved.filter((product) => product.isArchived !== true && product.status !== 'draft');
   rememberReadCache('products:public', activeProducts, PUBLIC_DATA_CACHE_TTL_MS);
   return activeProducts;
 }
@@ -349,9 +357,28 @@ export async function permanentlyDeleteArchivedProduct(productId: number) {
 export async function loadSiteContent(): Promise<Partial<SiteContent>> {
   return cachedRead('settings:site-content', async () => {
     if (supabase) {
-      const { data, error } = await supabase.from('store_settings').select('value').eq('key', 'site_content').maybeSingle();
-      if (error) throw error;
-      return (data?.value || {}) as Partial<SiteContent>;
+      const [{ data: contentRow, error: contentError }, { data: settingRows, error: settingsError }] = await Promise.all([
+        supabase.from('store_settings').select('value').eq('key', 'site_content').maybeSingle(),
+        supabase.from('site_settings').select('key,value').eq('section', 'storefront'),
+      ]);
+      if (contentError) throw contentError;
+      if (settingsError) throw settingsError;
+      const content = (contentRow?.value || {}) as Partial<SiteContent>;
+      const settings = Object.fromEntries((settingRows || []).map((row) => [row.key, row.value]));
+      const contact = settings.contact as { whatsappNumber?: string; feedbackEmail?: string } | undefined;
+      const sections = settings.sections as { offersEnabled?: boolean; tutorialsConfigured?: boolean; reelsConfigured?: boolean } | undefined;
+      return {
+        ...content,
+        ...(settings.promo_bar ? { promoBar: settings.promo_bar } : {}),
+        ...(contact ? { whatsappNumber: contact.whatsappNumber, feedbackEmail: contact.feedbackEmail } : {}),
+        ...(sections ? {
+          offersEnabled: sections.offersEnabled,
+          offersEnabledConfigured: true,
+          tutorialsConfigured: sections.tutorialsConfigured,
+          reelsConfigured: sections.reelsConfigured,
+        } : {}),
+        ...(settings.hero ? { hero: { ...content.hero, ...(settings.hero as SiteContent['hero']) } } : {}),
+      } as Partial<SiteContent>;
     }
     return readLocal<Partial<SiteContent>>('moon-face-site-content', {});
   }, PUBLIC_DATA_CACHE_TTL_MS);
@@ -359,8 +386,17 @@ export async function loadSiteContent(): Promise<Partial<SiteContent>> {
 
 export async function saveSiteContent(content: SiteContent) {
   if (supabase) {
-    const { error } = await supabase.from('store_settings').upsert({ key: 'site_content', value: content, updated_at: new Date().toISOString() });
+    const updatedAt = new Date().toISOString();
+    const [{ error }, { error: settingsError }] = await Promise.all([
+      supabase.from('store_settings').upsert({ key: 'site_content', value: content, updated_at: updatedAt }),
+      supabase.from('site_settings').upsert([
+        { key: 'promo_bar', section: 'storefront', value: content.promoBar, updated_at: updatedAt },
+        { key: 'contact', section: 'storefront', value: { whatsappNumber: content.whatsappNumber, feedbackEmail: content.feedbackEmail }, updated_at: updatedAt },
+        { key: 'sections', section: 'storefront', value: { offersEnabled: content.offersEnabled, tutorialsConfigured: content.tutorialsConfigured, reelsConfigured: content.reelsConfigured }, updated_at: updatedAt },
+      ]),
+    ]);
     if (error) throw error;
+    if (settingsError) throw settingsError;
   } else {
     writeLocal('moon-face-site-content', content);
   }
@@ -993,7 +1029,22 @@ export async function deleteProductComment(id: string) {
   invalidateProductFeedback();
 }
 
-export async function saveUploadedMedia(blob: Blob, _filename: string, tryLosslessCompression = false) {
+function uploadBlobWithProgress(url: string, headers: Record<string, string>, blob: Blob, onProgress?: (progress: number) => void) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('PUT', url);
+    Object.entries(headers).forEach(([name, value]) => request.setRequestHeader(name, value));
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress?.(Math.round((event.loaded / event.total) * 100));
+    };
+    request.onerror = () => reject(new Error('تعذر الاتصال بخدمة التخزين.'));
+    request.onabort = () => reject(new Error('أُلغي رفع الملف.'));
+    request.onload = () => resolve({ status: request.status, body: request.responseText });
+    request.send(blob);
+  });
+}
+
+export async function saveUploadedMedia(blob: Blob, _filename: string, tryLosslessCompression = false, onProgress?: (progress: number) => void) {
   if (blob.size > 100 * 1024 * 1024) throw new Error('حجم الملف يتجاوز 100MB. اختر ملفاً أصغر.');
   if (supabase) {
     const { data: { session }, error: sessionError } = await supabase.auth.getSession();
@@ -1001,17 +1052,24 @@ export async function saveUploadedMedia(blob: Blob, _filename: string, tryLossle
     if (!session?.access_token) throw new Error('يجب تسجيل الدخول كمالك للمتجر لرفع الملفات.');
 
     if (blob.type.startsWith('image/') || blob.type === 'application/octet-stream') {
-      const response = await fetch(`${backendUrl}/api/upload-r2-image`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-          'Content-Type': blob.type || 'application/octet-stream',
-        },
-        body: blob,
+      const { status, body } = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('POST', `${backendUrl}/api/upload-r2-image`);
+        request.setRequestHeader('Authorization', `Bearer ${session.access_token}`);
+        request.setRequestHeader('Content-Type', blob.type || 'application/octet-stream');
+        request.upload.onprogress = (event) => {
+          if (event.lengthComputable) onProgress?.(Math.round((event.loaded / event.total) * 100));
+        };
+        request.onerror = () => reject(new Error('تعذر الاتصال بخدمة التخزين.'));
+        request.onabort = () => reject(new Error('أُلغي رفع الصورة.'));
+        request.onload = () => resolve({ status: request.status, body: request.responseText });
+        request.send(blob);
       });
-      const result = await response.json().catch(() => ({})) as { publicUrl?: string; error?: string };
-      if (!response.ok) throw new Error(result.error || `تعذر رفع الصورة (HTTP ${response.status}).`);
+      let result: { publicUrl?: string; error?: string } = {};
+      try { result = JSON.parse(body) as typeof result; } catch { /* The server response is validated below. */ }
+      if (status < 200 || status >= 300) throw new Error(result.error || `تعذر رفع الصورة (HTTP ${status}).`);
       if (!result.publicUrl) throw new Error('استجابة رفع الصورة غير مكتملة.');
+      onProgress?.(100);
       return result.publicUrl;
     }
 
@@ -1035,18 +1093,18 @@ export async function saveUploadedMedia(blob: Blob, _filename: string, tryLossle
       throw new Error('استجابة رفع الملف غير مكتملة.');
     }
 
-    const uploadResponse = await fetch(result.uploadUrl, {
-      method: 'PUT',
-      headers: {
+    onProgress?.(0);
+    const uploadResponse = await uploadBlobWithProgress(result.uploadUrl, {
         'Content-Type': result.contentType,
         'Cache-Control': result.cacheControl,
-      },
-      body: blob,
-    });
-    if (!uploadResponse.ok) throw new Error(`تعذر رفع الملف إلى Cloudflare R2 (HTTP ${uploadResponse.status}).`);
+      }, blob, onProgress);
+    if (uploadResponse.status < 200 || uploadResponse.status >= 300) throw new Error(`تعذر رفع الملف إلى Cloudflare R2 (HTTP ${uploadResponse.status}).`);
+    onProgress?.(100);
     return result.publicUrl;
   }
-  return saveLocalMedia(blob, tryLosslessCompression);
+  const url = await saveLocalMedia(blob, tryLosslessCompression);
+  onProgress?.(100);
+  return url;
 }
 
 export async function deleteStoredMedia(source: string) {

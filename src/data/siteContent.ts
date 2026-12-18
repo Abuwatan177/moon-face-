@@ -1,6 +1,7 @@
 export type SiteContent = {
   offersEnabled: boolean;
   offersEnabledConfigured: boolean;
+  promoBar: { enabled: boolean; text: string; backgroundColor: string; textColor: string; linkUrl: string };
   productTypes: string[];
   productTypeCovers: Record<string, { image: string; positionX: number; positionY: number; zoom: number }>;
   storeLogo: string;
@@ -32,6 +33,7 @@ export type SiteContent = {
     titleLine3: string;
     description: string;
     primaryButton: string;
+    linkUrl?: string;
     image: string;
     media: { type: 'image' | 'video'; url: string }[];
   };
@@ -49,6 +51,7 @@ export type SiteContent = {
 export const defaultSiteContent: SiteContent = {
   offersEnabled: true,
   offersEnabledConfigured: false,
+  promoBar: { enabled: false, text: '', backgroundColor: '#563C2E', textColor: '#FFFFFF', linkUrl: '' },
   productTypes: ['مودال', 'شيفون', 'قطن'],
   productTypeCovers: {},
   storeLogo: '/media/favicon.svg',

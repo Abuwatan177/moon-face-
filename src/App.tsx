@@ -24,6 +24,7 @@ import { playStoreSound } from './utils/storeSounds';
 import { toWebpStorageUrl } from './utils/media';
 import { getProductImageUrl, getProductImageUrls } from './utils/productImages';
 import LegalPage from './components/LegalPage';
+import PromotionBar from './components/PromotionBar';
 
 export type WishlistItem = Product & { selectedColor: string };
 
@@ -186,6 +187,10 @@ const mergeSiteContent = (value: Partial<SiteContent> | null | undefined): SiteC
     ...(value && typeof value === 'object' ? value : {}),
     offersEnabled: value?.offersEnabledConfigured === true ? value.offersEnabled === true : defaultSiteContent.offersEnabled,
     offersEnabledConfigured: value?.offersEnabledConfigured === true,
+    promoBar: {
+      ...defaultSiteContent.promoBar,
+      ...(value?.promoBar && typeof value.promoBar === 'object' ? value.promoBar : {}),
+    },
     productTypes: productTypes.length ? productTypes : defaultSiteContent.productTypes,
     productTypeCovers,
     storeLogo: typeof value?.storeLogo === 'string' && !isRetiredBundledMedia(value.storeLogo) ? value.storeLogo : defaultSiteContent.storeLogo,
@@ -336,6 +341,24 @@ function StorefrontApp() {
       window.removeEventListener('online', refreshWhenOnline);
     };
   }, []);
+  useEffect(() => {
+    let active = true;
+    const refreshAssistantChanges = async () => {
+      try {
+        const [catalog, content] = await Promise.all([loadProducts(), loadSiteContent()]);
+        if (!active) return;
+        setProducts(normalizeProducts(catalog ?? defaultProducts).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0)));
+        setSiteContent(mergeSiteContent(content));
+      } catch (error) {
+        console.error('تعذر تحديث المتجر بعد تأكيد تغيير المساعد', error);
+      }
+    };
+    window.addEventListener('moon-face:assistant-change-confirmed', refreshAssistantChanges);
+    return () => {
+      active = false;
+      window.removeEventListener('moon-face:assistant-change-confirmed', refreshAssistantChanges);
+    };
+  }, []);
   const addToCart = (product: Product, selectedColor: string) => {
     const selectedColorData = product.colors?.find((color) => color.name === selectedColor);
     const colorAvailable = selectedColorData?.available ?? true;
@@ -409,6 +432,7 @@ function StorefrontApp() {
         wishlist={wishlist}
         onToggleWishlist={toggleWishlist}
       />
+      <PromotionBar settings={siteContent.promoBar} />
       <EditorialHero key={language} content={siteContent.hero} featuredImage={products[0]?.image} language={language} />
       {siteContent.offersEnabled && <SpecialOffers products={products} onAdd={addToCart} wishlist={wishlist} onToggleWishlist={toggleWishlist} onRequireAuth={() => setAccountOpen(true)} />}
       <ProductShowcase products={products} productTypes={siteContent.productTypes} productTypeCovers={siteContent.productTypeCovers} tutorials={siteContent.tutorials} collectionVideo={siteContent.collectionVideo} onAdd={addToCart} wishlist={wishlist} onToggleWishlist={toggleWishlist} onRequireAuth={() => setAccountOpen(true)} />

@@ -7,6 +7,7 @@
     "dev": "vite",
     "backend": "node --env-file-if-exists=.env.server --env-file-if-exists=.env server/index.js",
     "build": "vite build",
+    "test:assistant": "node --test server/services/assistant.test.js server/services/assistantTools.test.js",
     "preview": "vite preview",
     "compress-images": "node scripts/compress-old-images.mjs",
     "media:migrate:compress": "node --env-file=.env.server scripts/compress-store-media.mjs",
@@ -26,7 +27,8 @@
     "react-intersection-observer": "^11.0.0",
     "sharp": "^0.35.5",
     "tailwind-merge": "3.4.0",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.17",

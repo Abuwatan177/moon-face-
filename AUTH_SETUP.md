@@ -43,6 +43,16 @@ The owner-only wheel tab controls whether the wheel is visible and edits its pri
 
 Products in this project are stored as JSONB entries in `store_settings.value` rather than a relational `products` table. Product archival uses the `isArchived` property on each entry. Public catalog reads go through `get_public_products()` and return active products only; owner-only catalog saves archive omitted records. Run the updated `supabase.sql` before using this filtering in a connected project.
 
+## Owner AI assistant
+
+The Arabic assistant is loaded only inside the owner-protected admin panel. Run the updated `supabase.sql` to create `site_settings`, the owner-readable audit log, pending confirmations, and the fixed audit/undo database functions. Existing products are treated as published during the migration; newly created assistant products remain drafts until explicitly published. Existing category names are used as category IDs because the catalog has no categories table.
+
+Set `GEMINI_API_KEY` only in the backend environment and optionally set `GEMINI_MODEL` (defaults to `gemini-3.8-flash`, which supports function calling and audio input). Never use a `VITE_` variable for AI or service-role credentials. For local development, the `backend` script reads `.env.server` and `.env` from the repository root; the Vite frontend reads `.env` and `.env.local`. The backend CORS allowlist includes `http://localhost:5173` and `http://127.0.0.1:5173`, while the frontend calls `http://localhost:3001` by default, so a separate Vite proxy is not required.
+
+To run locally, copy `.env.example` to `.env`, fill in `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `GEMINI_API_KEY`, then start the backend with `npm run backend` and the frontend with `npm run dev` in separate terminals. In Supabase Dashboard, add `http://localhost:5173/**` under **Authentication → URL Configuration → Redirect URLs**; Google sign-in otherwise falls back to the configured production Site URL. Open `http://localhost:5173` and sign in as the store owner. Restart the backend after changing the Gemini key or model. Chat, confirmation, cancellation, undo-preview, and audio-transcription endpoints all require a valid owner session. Image/video uploads reuse the existing owner-authenticated R2 flow; media is uploaded before its URL is included in a chat request. The assistant cannot directly execute SQL or modify source files. All write tools create a preview; the owner must confirm before a server-side fixed operation records the change and its previous state. Undo also requires a confirmation preview.
+
+The assistant’s current settings allowlist covers the promotion bar, contact details, visible storefront sections, and the home hero banner. The browser uses speech recognition where supported and otherwise uploads a short Arabic audio recording to the authenticated server transcription endpoint. Microphone permission is enabled for the site origin; camera permission remains disabled.
+
 Supabase Auth already persists browser sessions across visits and refreshes access tokens (`persistSession` and `autoRefreshToken` are enabled in the client). Keep production on HTTPS and do not clear the site's browser storage if the customer expects the same device to remain signed in.
 
 ## Product SEO and sharing

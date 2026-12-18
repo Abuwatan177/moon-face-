@@ -72,6 +72,215 @@ create table if not exists public.store_settings (
   value jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
+
+create table if not exists public.site_settings (
+  key text primary key,
+  section text not null,
+  value jsonb not null,
+  updated_at timestamptz not null default now()
+);
+alter table public.site_settings enable row level security;
+drop policy if exists "public read storefront settings" on public.site_settings;
+create policy "public read storefront settings" on public.site_settings for select to anon, authenticated
+using (section = 'storefront');
+drop policy if exists "owner manage site settings" on public.site_settings;
+create policy "owner manage site settings" on public.site_settings for all to authenticated
+using (public.is_store_owner()) with check (public.is_store_owner());
+
+create table if not exists public.change_logs (
+  id bigint generated always as identity primary key,
+  actor_id uuid not null references public.profiles(id),
+  action_type text not null,
+  target_table text not null,
+  target_id text not null,
+  previous_state jsonb,
+  new_state jsonb,
+  created_at timestamptz not null default now(),
+  undone_at timestamptz,
+  undone_by uuid references public.profiles(id)
+);
+create index if not exists change_logs_actor_created_idx on public.change_logs(actor_id, created_at desc);
+alter table public.change_logs enable row level security;
+drop policy if exists "owner read change logs" on public.change_logs;
+create policy "owner read change logs" on public.change_logs for select to authenticated
+using (public.is_store_owner());
+
+create table if not exists public.assistant_pending_actions (
+  id uuid primary key default extensions.gen_random_uuid(),
+  actor_id uuid not null references public.profiles(id) on delete cascade,
+  action_type text not null,
+  payload jsonb not null,
+  preview jsonb not null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default now() + interval '15 minutes',
+  confirmed_at timestamptz,
+  canceled_at timestamptz
+);
+create index if not exists assistant_pending_actor_created_idx on public.assistant_pending_actions(actor_id, created_at desc);
+alter table public.assistant_pending_actions enable row level security;
+
+insert into public.site_settings (key, section, value)
+values (
+  'promo_bar',
+  'storefront',
+  '{"enabled":false,"text":"","backgroundColor":"#563C2E","textColor":"#FFFFFF","linkUrl":""}'::jsonb
+)
+on conflict (key) do nothing;
+
+insert into public.site_settings (key, section, value)
+select 'contact', 'storefront', jsonb_build_object(
+  'whatsappNumber', coalesce(value->>'whatsappNumber', ''),
+  'feedbackEmail', coalesce(value->>'feedbackEmail', '')
+)
+from public.store_settings where key = 'site_content'
+on conflict (key) do nothing;
+
+insert into public.site_settings (key, section, value)
+select 'sections', 'storefront', jsonb_build_object(
+  'offersEnabled', coalesce((value->>'offersEnabled')::boolean, true),
+  'tutorialsConfigured', coalesce((value->>'tutorialsConfigured')::boolean, false),
+  'reelsConfigured', coalesce((value->>'reelsConfigured')::boolean, false)
+)
+from public.store_settings where key = 'site_content'
+on conflict (key) do nothing;
+
+create or replace function public.assistant_apply_change(
+  p_actor_id uuid,
+  p_action_type text,
+  p_target_table text,
+  p_target_id text,
+  p_previous_state jsonb,
+  p_new_state jsonb
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  current_state jsonb;
+  log_id bigint;
+begin
+  if not exists (select 1 from public.profiles where id = p_actor_id and is_store_owner) then
+    raise exception 'Store owner access required' using errcode = '42501';
+  end if;
+
+  if p_target_table = 'store_settings' and p_target_id = 'products' then
+    if pg_catalog.jsonb_typeof(p_new_state) is distinct from 'array' then
+      raise exception 'Invalid product catalog';
+    end if;
+    select value into current_state from public.store_settings where key = 'products' for update;
+    current_state := coalesce(current_state, '[]'::jsonb);
+    if current_state is distinct from p_previous_state then
+      raise exception 'Store data changed since preview' using errcode = '40001';
+    end if;
+    insert into public.store_settings (key, value, updated_at)
+    values ('products', p_new_state, pg_catalog.now())
+    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+  elsif p_target_table = 'site_settings' and p_target_id in ('promo_bar', 'contact', 'sections', 'hero') then
+    select pg_catalog.jsonb_build_object('section', section, 'value', value)
+      into current_state from public.site_settings where key = p_target_id for update;
+    if current_state is distinct from p_previous_state then
+      raise exception 'Store data changed since preview' using errcode = '40001';
+    end if;
+    if p_new_state is null then
+      delete from public.site_settings where key = p_target_id;
+    else
+      if pg_catalog.jsonb_typeof(p_new_state) is distinct from 'object'
+        or p_new_state->>'section' is distinct from 'storefront'
+        or not (p_new_state ? 'value') then
+        raise exception 'Invalid site setting';
+      end if;
+      insert into public.site_settings (key, section, value, updated_at)
+      values (p_target_id, 'storefront', p_new_state->'value', pg_catalog.now())
+      on conflict (key) do update
+      set section = excluded.section, value = excluded.value, updated_at = excluded.updated_at;
+    end if;
+  else
+    raise exception 'Unsupported assistant target';
+  end if;
+
+  insert into public.change_logs (actor_id, action_type, target_table, target_id, previous_state, new_state)
+  values (p_actor_id, p_action_type, p_target_table, p_target_id, p_previous_state, p_new_state)
+  returning id into log_id;
+  return log_id;
+end;
+$$;
+revoke all on function public.assistant_apply_change(uuid, text, text, text, jsonb, jsonb) from public, anon, authenticated;
+grant execute on function public.assistant_apply_change(uuid, text, text, text, jsonb, jsonb) to service_role;
+
+create or replace function public.assistant_undo_last_change(p_actor_id uuid, p_change_id bigint)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  last_change public.change_logs%rowtype;
+  current_state jsonb;
+  new_log_id bigint;
+begin
+  if not exists (select 1 from public.profiles where id = p_actor_id and is_store_owner) then
+    raise exception 'Store owner access required' using errcode = '42501';
+  end if;
+
+  select * into last_change
+  from public.change_logs
+  where id = p_change_id and actor_id = p_actor_id and undone_at is null and action_type <> 'undo'
+  limit 1
+  for update;
+  if not found then return null; end if;
+  if exists (
+    select 1 from public.change_logs later
+    where later.actor_id = p_actor_id and later.undone_at is null and later.action_type <> 'undo'
+      and (later.created_at, later.id) > (last_change.created_at, last_change.id)
+  ) then
+    raise exception 'A newer store change exists; request a fresh undo preview';
+  end if;
+
+  if last_change.target_table = 'store_settings' and last_change.target_id = 'products' then
+    select value into current_state from public.store_settings where key = 'products' for update;
+    current_state := coalesce(current_state, '[]'::jsonb);
+    if current_state is distinct from last_change.new_state then
+      raise exception 'Store data changed since the last change';
+    end if;
+    insert into public.store_settings (key, value, updated_at)
+    values ('products', last_change.previous_state, pg_catalog.now())
+    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+  elsif last_change.target_table = 'site_settings'
+    and last_change.target_id in ('promo_bar', 'contact', 'sections', 'hero') then
+    select pg_catalog.jsonb_build_object('section', section, 'value', value)
+      into current_state from public.site_settings where key = last_change.target_id for update;
+    if current_state is distinct from last_change.new_state then
+      raise exception 'Store data changed since the last change';
+    end if;
+    if last_change.previous_state is null then
+      delete from public.site_settings where key = last_change.target_id;
+    else
+      insert into public.site_settings (key, section, value, updated_at)
+      values (
+        last_change.target_id,
+        last_change.previous_state->>'section',
+        last_change.previous_state->'value',
+        pg_catalog.now()
+      )
+      on conflict (key) do update
+      set section = excluded.section, value = excluded.value, updated_at = excluded.updated_at;
+    end if;
+  else
+    raise exception 'Unsupported undo target';
+  end if;
+
+  update public.change_logs set undone_at = pg_catalog.now(), undone_by = p_actor_id where id = last_change.id;
+  insert into public.change_logs (actor_id, action_type, target_table, target_id, previous_state, new_state)
+  values (p_actor_id, 'undo', last_change.target_table, last_change.target_id, last_change.new_state, last_change.previous_state)
+  returning id into new_log_id;
+  return pg_catalog.jsonb_build_object('id', last_change.id, 'undo_log_id', new_log_id);
+end;
+$$;
+revoke all on function public.assistant_undo_last_change(uuid, bigint) from public, anon, authenticated;
+grant execute on function public.assistant_undo_last_change(uuid, bigint) to service_role;
+
 alter table public.store_settings enable row level security;
 drop policy if exists "public read store settings" on public.store_settings;
 create policy "public read store settings" on public.store_settings for select to anon, authenticated using (key in ('site_content', 'loyalty_config', 'wheel_config'));
@@ -96,6 +305,7 @@ begin
     select coalesce(pg_catalog.jsonb_agg(products.product order by products.ordinality), '[]'::jsonb)
     from pg_catalog.jsonb_array_elements(catalog) with ordinality as products(product, ordinality)
     where products.product->>'isArchived' is distinct from 'true'
+      and products.product->>'status' is distinct from 'draft'
   );
 end;
 $$;
@@ -224,6 +434,7 @@ begin
     limit 1;
     if catalog_product is null
       or catalog_product->>'isArchived' = 'true'
+      or catalog_product->>'status' = 'draft'
       or coalesce(catalog_product->>'price', '') !~ '^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$'
       or not exists (
         select 1 from pg_catalog.jsonb_array_elements(coalesce(catalog_product->'colors', '[]'::jsonb)) as color(value)
@@ -499,6 +710,22 @@ on conflict (key) do nothing;
 insert into public.loyalty_accounts (user_id)
 select id from auth.users
 on conflict (user_id) do nothing;
+
+update public.store_settings settings
+set value = (
+  select coalesce(
+    jsonb_agg(
+      case when product.value->>'status' = 'draft'
+        then product.value
+        else product.value || jsonb_build_object('status', 'published')
+      end
+      order by product.ordinality
+    ),
+    '[]'::jsonb
+  )
+  from jsonb_array_elements(settings.value) with ordinality as product(value, ordinality)
+)
+where settings.key = 'products' and jsonb_typeof(settings.value) = 'array';
 
 create or replace function public.handle_loyalty_account_created()
 returns trigger
