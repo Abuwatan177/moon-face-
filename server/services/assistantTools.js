@@ -1,7 +1,30 @@
 import { z } from 'zod';
 
+const ASSISTANT_DB_TIMEOUT_MS = 5000;
+const CONTEXT_CACHE_TTL_MS = 60_000;
+
 const httpsUrl = z.string().url().max(2048).refine((value) => new URL(value).protocol === 'https:', 'يجب استخدام رابط HTTPS.');
 const shortText = (max) => z.string().trim().min(1).max(max);
+
+let cachedCategories = null;
+let categoriesCacheExpiresAt = 0;
+
+export async function withAssistantDbTimeout(query, timeoutMs = ASSISTANT_DB_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(Object.assign(new Error('انتهت مهلة الاتصال بقاعدة البيانات. حاول مرة أخرى.'), { status: 504 }));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    const request = typeof query.abortSignal === 'function' ? query.abortSignal(controller.signal) : query;
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 const schemas = {
   get_store_summary: z.object({ period: z.enum(['7d', '30d', '90d']).default('30d') }).strict(),
@@ -80,6 +103,12 @@ const settingSchemas = {
   }).strict(),
 };
 
+const editableSettingsContext = {
+  promo_bar: 'enabled:boolean, text:string <=240, backgroundColor:#RRGGBB, textColor:#RRGGBB, linkUrl:HTTPS URL or empty',
+  contact: 'whatsappNumber:string <=32, feedbackEmail:email or empty',
+  sections: 'offersEnabled:boolean, tutorialsConfigured:boolean, reelsConfigured:boolean',
+};
+
 const actionTypes = new Set([
   'create_product_draft',
   'publish_product',
@@ -91,7 +120,9 @@ const actionTypes = new Set([
 ]);
 
 async function loadCatalog(supabase) {
-  const { data, error } = await supabase.from('store_settings').select('value').eq('key', 'products').maybeSingle();
+  const { data, error } = await withAssistantDbTimeout(
+    supabase.from('store_settings').select('value').eq('key', 'products').maybeSingle(),
+  );
   if (error) throw error;
   return Array.isArray(data?.value) ? data.value : [];
 }
@@ -103,8 +134,8 @@ function categoryEntries(catalog) {
 
 async function loadSiteSettings(supabase) {
   const [{ data, error }, { data: contentRow, error: contentError }] = await Promise.all([
-    supabase.from('site_settings').select('key,section,value,updated_at').eq('section', 'storefront').order('key'),
-    supabase.from('store_settings').select('value').eq('key', 'site_content').maybeSingle(),
+    withAssistantDbTimeout(supabase.from('site_settings').select('key,section,value,updated_at').eq('section', 'storefront').order('key')),
+    withAssistantDbTimeout(supabase.from('store_settings').select('value').eq('key', 'site_content').maybeSingle()),
   ]);
   if (error) throw error;
   if (contentError) throw contentError;
@@ -126,15 +157,64 @@ async function loadSiteSettings(supabase) {
   });
 }
 
+function imageUrl(value) {
+  if (typeof value === 'string') return value.trim();
+  if (!value || typeof value !== 'object') return '';
+  return [value.finalUrl, value.previewUrl, value.url, value.img].find((url) => typeof url === 'string' && url.trim())?.trim() || '';
+}
+
+function productImageUrls(product) {
+  const urls = new Set();
+  const add = (value) => {
+    const url = imageUrl(value);
+    if (url && !/^(?:blob:|data:)/i.test(url)) urls.add(url);
+  };
+  add(product.image);
+  for (const image of Array.isArray(product.images) ? product.images : []) add(image);
+  for (const media of Array.isArray(product.media) ? product.media : []) {
+    if (media?.type === 'image') add(media.url);
+  }
+  for (const color of Array.isArray(product.colors) ? product.colors : []) {
+    add(color?.image);
+    for (const image of Array.isArray(color?.images) ? color.images : []) add(image);
+    for (const media of Array.isArray(color?.media) ? color.media : []) {
+      if (media?.type === 'image') add(media.url);
+    }
+  }
+  return urls;
+}
+
+export async function getStoreCatalogCounts(supabase) {
+  const catalog = await loadCatalog(supabase);
+  const publishedProducts = catalog.filter((product) => product.isArchived !== true && product.status !== 'draft');
+  const images = new Set(publishedProducts.flatMap((product) => [...productImageUrls(product)]));
+  return { product_count: publishedProducts.length, image_count: images.size };
+}
+
+async function getCachedCategories(supabase) {
+  if (cachedCategories && Date.now() < categoriesCacheExpiresAt) return cachedCategories;
+  const categories = categoryEntries(await loadCatalog(supabase));
+  cachedCategories = categories;
+  categoriesCacheExpiresAt = Date.now() + CONTEXT_CACHE_TTL_MS;
+  return categories;
+}
+
+export function clearAssistantContextCache() {
+  cachedCategories = null;
+  categoriesCacheExpiresAt = 0;
+}
+
 async function persistPending(supabase, actorId, actionType, payload, preview) {
-  const { error: cleanupError } = await supabase.from('assistant_pending_actions').delete().lt('expires_at', new Date().toISOString());
+  const { error: cleanupError } = await withAssistantDbTimeout(
+    supabase.from('assistant_pending_actions').delete().lt('expires_at', new Date().toISOString()),
+  );
   if (cleanupError) throw cleanupError;
-  const { data, error } = await supabase.from('assistant_pending_actions').insert({
+  const { data, error } = await withAssistantDbTimeout(supabase.from('assistant_pending_actions').insert({
     actor_id: actorId,
     action_type: actionType,
     payload,
     preview,
-  }).select('id,expires_at').single();
+  }).select('id,expires_at').single());
   if (error) throw error;
   return { id: data.id, type: actionType, preview, expires_at: data.expires_at };
 }
@@ -185,7 +265,9 @@ async function createCatalogPending(supabase, actorId, actionType, makeNext, pre
 }
 
 async function createSettingPending(supabase, actorId, actionType, key, nextValue, preview) {
-  const { data, error } = await supabase.from('site_settings').select('section,value').eq('key', key).maybeSingle();
+  const { data, error } = await withAssistantDbTimeout(
+    supabase.from('site_settings').select('section,value').eq('key', key).maybeSingle(),
+  );
   if (error) throw error;
   const previous = data ? { section: data.section, value: data.value } : null;
   const next = { section: 'storefront', value: nextValue };
@@ -207,8 +289,10 @@ async function runTool(name, input, { supabase, actorId }) {
     const catalogPromise = loadCatalog(supabase);
     const rows = [];
     for (let offset = 0; ; offset += 1000) {
-      const { data, error } = await supabase.from('orders').select('status,products_total,created_at,order_total:payload->>total')
-        .gte('created_at', since).order('created_at', { ascending: true }).range(offset, offset + 999);
+      const { data, error } = await withAssistantDbTimeout(
+        supabase.from('orders').select('status,products_total,created_at,order_total:payload->>total')
+          .gte('created_at', since).order('created_at', { ascending: true }).range(offset, offset + 999),
+      );
       if (error) throw error;
       rows.push(...(data || []));
       if (!data || data.length < 1000) break;
@@ -318,10 +402,10 @@ async function runTool(name, input, { supabase, actorId }) {
     });
   }
   if (name === 'undo_last_change') {
-    const { data: latest, error } = await supabase.from('change_logs')
+    const { data: latest, error } = await withAssistantDbTimeout(supabase.from('change_logs')
       .select('id,action_type,target_table,target_id,previous_state,new_state,created_at')
       .eq('actor_id', actorId).is('undone_at', null).neq('action_type', 'undo')
-      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1).maybeSingle();
+      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(1).maybeSingle());
     if (error) throw error;
     if (!latest) return { message: 'لا يوجد تغيير سابق يمكن التراجع عنه.' };
     return {
@@ -349,19 +433,19 @@ export async function confirmAssistantAction(supabase, actorId, pendingId) {
   const parsedIdResult = z.string().uuid().safeParse(pendingId);
   if (!parsedIdResult.success) throw Object.assign(new Error('معرف المعاينة غير صالح.'), { status: 400 });
   const parsedId = parsedIdResult.data;
-  const { data: pending, error } = await supabase.from('assistant_pending_actions')
+  const { data: pending, error } = await withAssistantDbTimeout(supabase.from('assistant_pending_actions')
     .select('id,actor_id,action_type,payload,preview,expires_at,confirmed_at,canceled_at')
-    .eq('id', parsedId).eq('actor_id', actorId).maybeSingle();
+    .eq('id', parsedId).eq('actor_id', actorId).maybeSingle());
   if (error) throw error;
   if (!pending || pending.confirmed_at || pending.canceled_at || new Date(pending.expires_at).getTime() <= Date.now()) {
     throw Object.assign(new Error('انتهت صلاحية المعاينة أو لم تعد متاحة. أعد إرسال الطلب.'), { status: 409 });
   }
   if (!actionTypes.has(pending.action_type)) throw new Error('نوع الإجراء غير مسموح.');
   if (pending.action_type === 'undo_last_change') {
-    const { data, error: undoError } = await supabase.rpc('assistant_undo_last_change', {
+    const { data, error: undoError } = await withAssistantDbTimeout(supabase.rpc('assistant_undo_last_change', {
       p_actor_id: actorId,
       p_change_id: pending.payload.changeId,
-    });
+    }));
     if (undoError) throw undoError;
     if (!data) throw Object.assign(new Error('لا يوجد تغيير سابق يمكن التراجع عنه.'), { status: 409 });
   } else {
@@ -369,22 +453,24 @@ export async function confirmAssistantAction(supabase, actorId, pendingId) {
     if (!['store_settings', 'site_settings'].includes(targetTable) || !['products', 'promo_bar', 'contact', 'sections', 'hero'].includes(targetId)) {
       throw new Error('وجهة التغيير غير مسموحة.');
     }
-    const { error: applyError } = await supabase.rpc('assistant_apply_change', {
+    const { error: applyError } = await withAssistantDbTimeout(supabase.rpc('assistant_apply_change', {
       p_actor_id: actorId,
       p_action_type: pending.action_type,
       p_target_table: targetTable,
       p_target_id: targetId,
       p_previous_state: expectedState,
       p_new_state: nextState,
-    });
+    }));
     if (applyError) {
       if (applyError.code === '40001') throw Object.assign(new Error('تغيرت بيانات المتجر منذ إنشاء المعاينة. أعد إرسال الطلب لمراجعة أحدث البيانات.'), { status: 409 });
       throw applyError;
     }
   }
-  const { error: consumeError } = await supabase.from('assistant_pending_actions')
-    .update({ confirmed_at: new Date().toISOString() }).eq('id', parsedId).eq('actor_id', actorId).is('confirmed_at', null).is('canceled_at', null);
+  const { error: consumeError } = await withAssistantDbTimeout(supabase.from('assistant_pending_actions')
+    .update({ confirmed_at: new Date().toISOString() })
+    .eq('id', parsedId).eq('actor_id', actorId).is('confirmed_at', null).is('canceled_at', null));
   if (consumeError) throw consumeError;
+  clearAssistantContextCache();
   return { ok: true, preview: pending.preview };
 }
 
@@ -392,24 +478,20 @@ export async function cancelAssistantAction(supabase, actorId, pendingId) {
   const parsedIdResult = z.string().uuid().safeParse(pendingId);
   if (!parsedIdResult.success) throw Object.assign(new Error('معرف المعاينة غير صالح.'), { status: 400 });
   const parsedId = parsedIdResult.data;
-  const { data, error } = await supabase.from('assistant_pending_actions')
+  const { data, error } = await withAssistantDbTimeout(supabase.from('assistant_pending_actions')
     .update({ canceled_at: new Date().toISOString() })
     .eq('id', parsedId).eq('actor_id', actorId).is('confirmed_at', null).is('canceled_at', null)
-    .select('id').maybeSingle();
+    .select('id').maybeSingle());
   if (error) throw error;
   if (!data) throw Object.assign(new Error('المعاينة غير موجودة أو انتهت صلاحيتها.'), { status: 404 });
   return { ok: true };
 }
 
 export async function getAssistantContext(supabase) {
-  const [catalog, settings] = await Promise.all([loadCatalog(supabase), loadSiteSettings(supabase)]);
+  const [categories, settings] = await Promise.all([getCachedCategories(supabase), loadSiteSettings(supabase)]);
   return {
-    categories: categoryEntries(catalog),
-    editable_settings: {
-      promo_bar: 'enabled:boolean, text:string <=240, backgroundColor:#RRGGBB, textColor:#RRGGBB, linkUrl:HTTPS URL or empty',
-      contact: 'whatsappNumber:string <=32, feedbackEmail:email or empty',
-      sections: 'offersEnabled:boolean, tutorialsConfigured:boolean, reelsConfigured:boolean',
-    },
+    categories,
+    editable_settings: editableSettingsContext,
     settings,
   };
 }

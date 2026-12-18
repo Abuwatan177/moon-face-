@@ -58,6 +58,7 @@ const r2UploadTypes = new Map([
 ]);
 const r2UploadCacheControl = 'public, max-age=31536000, immutable';
 const app = express();
+const ASSISTANT_AUTH_TIMEOUT_MS = 4000;
 const port = Number(process.env.API_PORT || 3001);
 const casperLogin = process.env.CASPER_LOGIN?.trim();
 const casperPassword = process.env.CASPER_PASSWORD;
@@ -146,13 +147,36 @@ async function getIdentity(request) {
   return { sessionId, userId: data.user.id };
 }
 
+async function withAssistantAuthTimeout(operation, message) {
+  const controller = new AbortController();
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(Object.assign(new Error(message), { status: 504 }));
+      controller.abort();
+    }, ASSISTANT_AUTH_TIMEOUT_MS);
+  });
+  try {
+    const request = typeof operation?.abortSignal === 'function' ? operation.abortSignal(controller.signal) : operation;
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 async function requireStoreOwner(request) {
   const token = request.get('authorization')?.replace(/^Bearer\s+/i, '');
   if (!token) throw Object.assign(new Error('Authentication required.'), { status: 401 });
-  const { data, error } = await supabase.auth.getUser(token);
+  const { data, error } = await withAssistantAuthTimeout(
+    supabase.auth.getUser(token),
+    'انتهت مهلة التحقق من جلسة الدخول.',
+  );
   if (error || !data.user) throw Object.assign(new Error('Authentication required.'), { status: 401 });
-  const { data: profile, error: profileError } = await supabase.from('profiles')
-    .select('is_store_owner').eq('id', data.user.id).maybeSingle();
+  const profileQuery = supabase.from('profiles').select('is_store_owner').eq('id', data.user.id).maybeSingle();
+  const { data: profile, error: profileError } = await withAssistantAuthTimeout(
+    profileQuery,
+    'انتهت مهلة التحقق من صلاحية المالك.',
+  );
   if (profileError) throw profileError;
   if (!profile?.is_store_owner) throw Object.assign(new Error('Store owner access required.'), { status: 403 });
   return data.user;
@@ -165,6 +189,7 @@ async function requireStoreOwnerMiddleware(request, response, next) {
   } catch (error) {
     const status = Number(error?.status);
     if (status === 401 || status === 403) return response.status(status).json({ error: error.message });
+    if (status === 504) return response.status(status).json({ error: error.message });
     logLimitedError('admin-assistant-auth', 'Could not verify assistant authorization:', error?.name || 'Unknown error');
     response.status(503).json({ error: 'تعذر التحقق من صلاحية حساب الإدارة.' });
   }
@@ -1000,7 +1025,9 @@ app.post('/api/admin/assistant/transcribe', requireStoreOwnerMiddleware, parseAs
     response.json({ text });
   } catch (error) {
     logLimitedError('assistant-transcription', 'Audio transcription request failed:', error?.name || 'Unknown error');
-    response.status(Number(error?.status) || 502).json({ error: 'تعذر تحويل التسجيل إلى نص. جرّب التسجيل مرة أخرى.' });
+    response.status(Number(error?.status) || 502).json({
+      error: error?.message || 'تعذر تحويل التسجيل إلى نص. جرّب التسجيل مرة أخرى.',
+    });
   }
 });
 

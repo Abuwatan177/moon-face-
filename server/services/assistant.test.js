@@ -1,20 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { handleAssistantChat } from './assistant.js';
-import { DEFAULT_GEMINI_MODEL, transcribeGeminiAudio } from './geminiApi.js';
+import { DEFAULT_GEMINI_MODEL, requestGemini, transcribeGeminiAudio } from './geminiApi.js';
+import { clearAssistantContextCache, getAssistantContext, withAssistantDbTimeout } from './assistantTools.js';
 
-function fakeSupabase() {
+function fakeSupabase(catalog = []) {
   return {
     from(table) {
       const filters = {};
       return {
         select() { return this; },
         eq(field, value) { filters[field] = value; return this; },
+        abortSignal() { return this; },
         async maybeSingle() {
-          return {
-            data: table === 'store_settings' && filters.key === 'products' ? { value: [] } : null,
-            error: null,
-          };
+          if (table === 'store_settings' && filters.key === 'products') return { data: { value: catalog }, error: null };
+          if (table === 'store_settings' && filters.key === 'site_content') return { data: { value: {} }, error: null };
+          return { data: null, error: null };
         },
         async order() { return { data: [], error: null }; },
       };
@@ -22,7 +23,7 @@ function fakeSupabase() {
   };
 }
 
-test('assistant uses Gemini function calling and returns the final model response', async () => {
+test('assistant uses Gemini function calling and formats tool results without another model round-trip', async () => {
   const previousKey = process.env.GEMINI_API_KEY;
   const previousModel = process.env.GEMINI_MODEL;
   const previousFetch = globalThis.fetch;
@@ -37,16 +38,10 @@ test('assistant uses Gemini function calling and returns the final model respons
     assert.equal(request.tools[0].functionDeclarations.length, 11);
     assert.equal(request.tools[0].functionDeclarations[0].name, 'get_store_summary');
     assert.equal(request.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
-    if (requestCount === 1) {
-      return new Response(JSON.stringify({
-        candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'list_categories', args: {} } }] } }],
-      }), { status: 200 });
-    }
-
-    assert.equal(request.contents[1].role, 'model');
-    assert.equal(request.contents[2].parts[0].functionResponse.name, 'list_categories');
+    assert.equal(request.generationConfig.maxOutputTokens, 512);
+    assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
     return new Response(JSON.stringify({
-      candidates: [{ content: { role: 'model', parts: [{ text: 'لا توجد تصنيفات حالياً.' }] } }],
+      candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'list_categories', args: {} } }] } }],
     }), { status: 200 });
   };
 
@@ -56,7 +51,7 @@ test('assistant uses Gemini function calling and returns the final model respons
       actorId: 'owner-id',
       input: { message: 'اعرض التصنيفات' },
     });
-    assert.equal(requestCount, 2);
+    assert.equal(requestCount, 1);
     assert.equal(result.reply, 'لا توجد تصنيفات حالياً.');
     assert.deepEqual(result.pending_actions, []);
   } finally {
@@ -65,6 +60,157 @@ test('assistant uses Gemini function calling and returns the final model respons
     else process.env.GEMINI_API_KEY = previousKey;
     if (previousModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = previousModel;
+  }
+});
+
+test('store image count is served directly without a Gemini key or model request', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = globalThis.fetch;
+  delete process.env.GEMINI_API_KEY;
+  globalThis.fetch = async () => { throw new Error('Gemini must not be called for a direct count.'); };
+  const catalog = [
+    { id: 1, status: 'published', image: 'https://cdn.example.com/one.webp', images: [{ img: 'https://cdn.example.com/one.webp' }], media: [{ type: 'image', url: 'https://cdn.example.com/two.webp' }] },
+    { id: 2, status: 'draft', image: 'https://cdn.example.com/draft.webp' },
+    { id: 3, status: 'published', isArchived: true, image: 'https://cdn.example.com/archived.webp' },
+  ];
+  try {
+    const result = await handleAssistantChat({
+      supabase: fakeSupabase(catalog),
+      actorId: 'owner-id',
+      input: { message: 'كم صورة بالمتجر؟' },
+    });
+    assert.equal(result.reply, 'عدد الصور الفريدة في المنتجات المنشورة: 2.');
+    assert.deepEqual(result.pending_actions, []);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('undo shortcut creates a confirmation preview without calling Gemini', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = globalThis.fetch;
+  delete process.env.GEMINI_API_KEY;
+  globalThis.fetch = async () => { throw new Error('Gemini must not be called for an undo preview.'); };
+  const supabase = {
+    from(table) {
+      return {
+        select() { return this; },
+        eq() { return this; },
+        is() { return this; },
+        neq() { return this; },
+        order() { return this; },
+        limit() { return this; },
+        delete() { return this; },
+        lt() { return Promise.resolve({ error: null }); },
+        insert() { return this; },
+        abortSignal() { return this; },
+        async maybeSingle() {
+          return table === 'change_logs'
+            ? { data: { id: 7, action_type: 'update_product', target_table: 'store_settings', target_id: 'products', previous_state: [], new_state: [], created_at: new Date().toISOString() }, error: null }
+            : { data: null, error: null };
+        },
+        async single() {
+          return { data: { id: '12edc105-e218-4f2a-8903-57d58f42dd1b', expires_at: new Date(Date.now() + 60_000).toISOString() }, error: null };
+        },
+      };
+    },
+  };
+  try {
+    const result = await handleAssistantChat({
+      supabase,
+      actorId: 'owner-id',
+      input: { message: 'تراجع عن آخر تعديل' },
+    });
+    assert.equal(result.pending_actions.length, 1);
+    assert.equal(result.pending_actions[0].type, 'undo_last_change');
+    assert.match(result.reply, /أكّد أو ألغِ/);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('Gemini provider errors identify timeout and invalid model configuration', async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: { message: 'model not found' },
+  }), { status: 404 });
+  try {
+    await assert.rejects(
+      requestGemini({ apiKey: 'key', model: 'missing-model', timeoutMs: 100, payload: {} }),
+      (error) => error.status === 503 && error.message.includes('GEMINI_MODEL'),
+    );
+
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      error: { message: 'API key not valid. Please pass a valid API key.' },
+    }), { status: 400 });
+    await assert.rejects(
+      requestGemini({ apiKey: 'invalid-key', model: DEFAULT_GEMINI_MODEL, timeoutMs: 100, payload: {} }),
+      (error) => error.status === 503 && error.message.includes('GEMINI_API_KEY'),
+    );
+
+    globalThis.fetch = (_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), { once: true });
+    });
+    await assert.rejects(
+      requestGemini({ apiKey: 'key', model: 'slow-model', timeoutMs: 1, payload: {} }),
+      (error) => error.status === 504 && error.message.includes('مهلة'),
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('database calls are bounded and fail with a timeout response', async () => {
+  await assert.rejects(
+    withAssistantDbTimeout(new Promise(() => {}), 2),
+    (error) => error.status === 504 && error.message.includes('قاعدة البيانات'),
+  );
+});
+
+test('assistant context caches categories for 60 seconds but continues reading live settings', async () => {
+  clearAssistantContextCache();
+  const originalNow = Date.now;
+  let catalogReads = 0;
+  let settingsReads = 0;
+  const supabase = {
+    from(table) {
+      let key;
+      return {
+        select() { return this; },
+        eq(field, value) { if (field === 'key') key = value; return this; },
+        abortSignal() { return this; },
+        async maybeSingle() {
+          if (table === 'store_settings' && key === 'products') {
+            catalogReads += 1;
+            return { data: { value: [{ category: 'تصنيف واحد' }] }, error: null };
+          }
+          return { data: { value: {} }, error: null };
+        },
+        async order() {
+          settingsReads += 1;
+          return { data: [], error: null };
+        },
+      };
+    },
+  };
+  try {
+    const first = await getAssistantContext(supabase);
+    const second = await getAssistantContext(supabase);
+    assert.deepEqual(first.categories, [{ id: 'تصنيف واحد', name: 'تصنيف واحد' }]);
+    assert.deepEqual(second.categories, first.categories);
+    assert.equal(catalogReads, 1);
+    assert.equal(settingsReads, 2);
+
+    Date.now = () => originalNow() + 60_001;
+    await getAssistantContext(supabase);
+    assert.equal(catalogReads, 2);
+  } finally {
+    Date.now = originalNow;
+    clearAssistantContextCache();
   }
 });
 
