@@ -192,7 +192,14 @@ test('order status changes and store content updates are staged with before/afte
   };
   const order = await executeAssistantTool('update_order_status', { order_id: 42, status: 'delivered' }, context);
   const orderDetails = await executeAssistantTool('update_order_details', { order_id: 42, customer_address: 'البيرة' }, context);
-  const content = await executeAssistantTool('update_store_content', { key: 'offersEnabled', value: false }, context);
+  const content = await executeAssistantTool('update_store_content', { key: 'offersEnabled', value: 'false' }, context);
+  const setting = await executeAssistantTool('update_site_setting', {
+    key: 'promo_bar',
+    value: JSON.stringify({ enabled: true, text: 'عرض اليوم', backgroundColor: '#563C2E', textColor: '#FFFFFF', linkUrl: '' }),
+  }, context);
+  const loyalty = await executeAssistantTool('update_loyalty_config', {
+    value: JSON.stringify({ pointsPerCurrency: 1, currencyValuePerPoint: 0.01, campaigns: [] }),
+  }, context);
 
   assert.deepEqual(order.pending_action.preview, {
     title: 'تحديث حالة الطلب #42',
@@ -202,7 +209,9 @@ test('order status changes and store content updates are staged with before/afte
   assert.equal(orderDetails.pending_action.preview.before.customer_address, 'رام الله');
   assert.equal(orderDetails.pending_action.preview.after.customer_address, 'البيرة');
   assert.equal(content.pending_action.preview.after, false);
-  assert.equal(supabase.pending.length, 3);
+  assert.equal(setting.pending_action.preview.after.enabled, true);
+  assert.equal(loyalty.pending_action.preview.after.pointsPerCurrency, 1);
+  assert.equal(supabase.pending.length, 5);
   assert.equal(supabase.liveWrites, 0);
   await assert.rejects(
     executeAssistantTool('update_store_content', { key: 'storeLogo', value: 'javascript:alert(1)' }, context),

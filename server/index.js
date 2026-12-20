@@ -1107,9 +1107,21 @@ app.post('/api/admin/notifications', async (request, response, next) => {
 
 app.use((error, _request, response, _next) => {
   if (!Number.isInteger(error.status) || error.status >= 500) {
-    logLimitedError(`api-${error.status || 500}-${error.code || error.name || 'error'}`, 'API request failed:', error.message);
+    logLimitedError(
+      `api-${error.status || 500}-${error.code || error.name || 'error'}`,
+      'API request failed:',
+      error.message,
+      error.code?.startsWith('GEMINI_') ? error.debugDetails || '' : '',
+    );
   }
-  response.status(error.status || 500).json({ error: error.status ? error.message : 'Internal server error.' });
+  const body = { error: error.status ? error.message : 'Internal server error.' };
+  if (error.code) body.code = error.code;
+  if (process.env.ASSISTANT_DEBUG_ERRORS === 'true'
+    && error.debugDetails
+    && _request.path.startsWith('/api/admin/assistant/')) {
+    body.details = error.debugDetails;
+  }
+  response.status(error.status || 500).json(body);
 });
 
 export default app;

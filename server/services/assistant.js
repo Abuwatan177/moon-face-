@@ -37,10 +37,49 @@ function toGeminiSchema(schema) {
     .map(([key, value]) => [key, toGeminiSchema(value)]));
 }
 
-const geminiFunctionDeclarations = assistantToolDefinitions.map(({ function: tool }) => ({
-  ...tool,
-  parameters: toGeminiSchema(tool.parameters),
-}));
+const geminiSchemaFields = new Set([
+  'type', 'description', 'enum', 'items', 'properties', 'required',
+]);
+const geminiSchemaTypes = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean']);
+
+function assertGeminiSchema(schema, path) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new Error(`Invalid Gemini function schema at ${path}: expected an object.`);
+  }
+  const unsupported = Object.keys(schema).filter((key) => !geminiSchemaFields.has(key));
+  if (unsupported.length) {
+    throw new Error(`Invalid Gemini function schema at ${path}: unsupported fields ${unsupported.join(', ')}.`);
+  }
+  if (!geminiSchemaTypes.has(schema.type)) {
+    throw new Error(`Invalid Gemini function schema at ${path}: unsupported type ${schema.type}.`);
+  }
+  if (schema.type === 'object') {
+    const properties = schema.properties;
+    if (!properties || !Object.keys(properties).length) {
+      throw new Error(`Invalid Gemini function schema at ${path}: OBJECT properties cannot be empty.`);
+    }
+    for (const [name, property] of Object.entries(properties)) {
+      assertGeminiSchema(property, `${path}.${name}`);
+    }
+    for (const required of schema.required || []) {
+      if (!Object.hasOwn(properties, required)) {
+        throw new Error(`Invalid Gemini function schema at ${path}: required property ${required} is not defined.`);
+      }
+    }
+  } else if (schema.type === 'array') {
+    assertGeminiSchema(schema.items, `${path}[]`);
+  }
+}
+
+const geminiFunctionDeclarations = assistantToolDefinitions.map(({ function: tool }) => {
+  const { parameters, ...declaration } = tool;
+  const result = {
+    ...declaration,
+    ...(parameters ? { parameters: toGeminiSchema(parameters) } : {}),
+  };
+  if (result.parameters) assertGeminiSchema(result.parameters, `${tool.name}.parameters`);
+  return result;
+});
 
 function assistantError(message, status) {
   return Object.assign(new Error(message), { status });

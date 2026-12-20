@@ -7,6 +7,24 @@ function geminiError(message, status, extra = {}) {
   return Object.assign(new Error(message), { status, ...extra });
 }
 
+function safeProviderMessage(message, apiKey) {
+  const providerMessage = String(message || 'Unknown Gemini error');
+  return (apiKey ? providerMessage.replaceAll(apiKey, '[redacted]') : providerMessage)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 800);
+}
+
+function logGeminiFailure(stage, model, error) {
+  console.error(`[assistant] Gemini ${stage} model failed`, {
+    model,
+    status: error?.providerStatus ?? error?.status ?? 'unknown',
+    code: error?.code || 'GEMINI_REQUEST_FAILED',
+    message: safeProviderMessage(error?.debugDetails || error?.message, getGeminiApiKey()),
+  });
+}
+
 function waitBeforeRetry(attempt) {
   return new Promise((resolve) => setTimeout(resolve, Math.min(800, 250 * (attempt + 1))));
 }
@@ -50,17 +68,48 @@ async function requestGeminiModel({ apiKey, model, payload, timeoutMs, retries }
 
     const body = await response.json().catch(() => null);
     if (!response.ok || !body || typeof body !== 'object' || Array.isArray(body)) {
-      const providerMessage = body?.error?.message || 'Invalid response';
+      const providerMessage = safeProviderMessage(body?.error?.message || 'Invalid response', apiKey);
       if (/api key.*(?:invalid|not valid)|invalid api key|api_key_invalid/i.test(providerMessage)
-        || response.status === 401 || response.status === 403) {
-        throw geminiError('مفتاح Gemini غير صالح أو غير مسموح. تحقق من GEMINI_API_KEY على الخادم.', 503, { keyConfiguration: true });
+        || response.status === 401) {
+        throw geminiError('مفتاح Gemini غير صالح أو غير مسموح. تحقق من GEMINI_API_KEY على الخادم.', 503, {
+          code: 'GEMINI_API_KEY_INVALID',
+          providerStatus: response.status,
+          debugDetails: providerMessage,
+          keyConfiguration: true,
+        });
       }
       if (response.status === 404) {
-        throw geminiError('نموذج Gemini غير متاح.', 503, { retryable: false });
+        throw geminiError('نموذج Gemini غير موجود أو غير متاح لهذا المفتاح.', 503, {
+          code: 'GEMINI_MODEL_NOT_FOUND',
+          providerStatus: response.status,
+          debugDetails: providerMessage,
+          retryable: false,
+        });
+      }
+      if (response.status === 403) {
+        throw geminiError('مفتاح Gemini لا يملك صلاحية استخدام هذا المورد أو النموذج.', 503, {
+          code: 'GEMINI_PERMISSION_DENIED',
+          providerStatus: response.status,
+          debugDetails: providerMessage,
+          retryable: false,
+        });
+      }
+      if (response.status === 400) {
+        throw geminiError('رفض Gemini الطلب. تحقق من تعريف الأدوات والحقول المرسلة.', 502, {
+          code: 'GEMINI_BAD_REQUEST',
+          providerStatus: response.status,
+          debugDetails: providerMessage,
+          retryable: false,
+        });
       }
       const retryable = RETRYABLE_STATUSES.has(response.status);
       const status = response.status >= 500 ? response.status : 502;
-      throw geminiError(`Gemini returned HTTP ${response.status}: ${providerMessage}`, status, { retryable });
+      throw geminiError(`Gemini returned HTTP ${response.status}.`, status, {
+        code: 'GEMINI_UPSTREAM_ERROR',
+        providerStatus: response.status,
+        debugDetails: providerMessage,
+        retryable,
+      });
     }
     return body;
   }
@@ -78,10 +127,21 @@ export async function requestGemini({
   try {
     return await requestGeminiModel({ apiKey, model, payload, timeoutMs, retries });
   } catch (primaryError) {
-    console.error('Primary Gemini model failed:', model, primaryError?.status || 'unknown');
+    logGeminiFailure('primary', model, primaryError);
     if (primaryError?.keyConfiguration) {
-      throw geminiError('مفتاح Gemini غير صالح أو غير مسموح. تحقق من GEMINI_API_KEY على الخادم.', 503);
+      throw geminiError('مفتاح Gemini غير صالح أو غير مسموح. تحقق من GEMINI_API_KEY على الخادم.', 503, {
+        code: primaryError.code,
+        debugDetails: primaryError.debugDetails,
+      });
     }
+    if (primaryError?.code === 'GEMINI_BAD_REQUEST' || primaryError?.code === 'GEMINI_PERMISSION_DENIED') {
+      throw geminiError(primaryError.message, primaryError.status, {
+        code: primaryError.code,
+        providerStatus: primaryError.providerStatus,
+        debugDetails: primaryError.debugDetails,
+      });
+    }
+    let fallbackError;
     if (fallbackModel && fallbackModel !== model) {
       try {
         return await requestGeminiModel({
@@ -91,11 +151,19 @@ export async function requestGemini({
           timeoutMs: Math.min(timeoutMs, 30_000),
           retries: 0,
         });
-      } catch (fallbackError) {
-        console.error('Gemini fallback model failed:', fallbackModel, fallbackError?.status || 'unknown');
+      } catch (error) {
+        fallbackError = error;
+        logGeminiFailure('fallback', fallbackModel, fallbackError);
       }
     }
-    throw geminiError('تعذر تجهيز رد المساعد بعد إعادة المحاولة والتبديل إلى النموذج الاحتياطي. لم يُطبّق أي تغيير؛ حاول مرة أخرى لاحقاً.', 503);
+    const failureDetails = [
+      `primary(${model}) HTTP ${primaryError?.providerStatus ?? primaryError?.status ?? 'unknown'}: ${safeProviderMessage(primaryError?.debugDetails || primaryError?.message, apiKey)}`,
+      ...(fallbackError ? [`fallback(${fallbackModel}) HTTP ${fallbackError?.providerStatus ?? fallbackError?.status ?? 'unknown'}: ${safeProviderMessage(fallbackError?.debugDetails || fallbackError?.message, apiKey)}`] : []),
+    ].join(' | ').slice(0, 1600);
+    throw geminiError('تعذر تجهيز رد المساعد بعد إعادة المحاولة والنموذج الاحتياطي. لم يُطبّق أي تغيير؛ تحقق من تفاصيل Gemini في سجلات الخادم.', 503, {
+      code: 'GEMINI_UPSTREAM_FAILURE',
+      debugDetails: failureDetails,
+    });
   }
 }
 

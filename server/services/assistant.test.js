@@ -82,16 +82,33 @@ test('assistant uses Gemini function calling and formats tool results without an
     assert.equal(request.tools[0].functionDeclarations.length, assistantToolDefinitions.length);
     assert.equal(request.tools[0].functionDeclarations[0].name, 'get_store_summary');
     assert.equal(request.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
+    const inspectSchema = (schema) => {
+      if (!schema || typeof schema !== 'object') return;
+      assert.equal('additionalProperties' in schema, false);
+      assert.equal('anyOf' in schema, false);
+      if (schema.type === 'object') assert.ok(Object.keys(schema.properties || {}).length > 0);
+      if (schema.properties) Object.values(schema.properties).forEach(inspectSchema);
+      if (schema.items) inspectSchema(schema.items);
+    };
+    request.tools[0].functionDeclarations.forEach(({ parameters }) => {
+      if (parameters) inspectSchema(parameters);
+    });
     const declaredNames = request.tools[0].functionDeclarations.map(({ name }) => name);
     for (const requiredTool of [
       'create_category', 'rename_category', 'delete_category', 'list_orders', 'update_order_status', 'update_order_details',
       'get_admin_activity', 'moderate_product_comment', 'delete_product_comment', 'update_store_content',
       'update_loyalty_config', 'update_wheel_config', 'prepare_store_notification',
     ]) assert.ok(declaredNames.includes(requiredTool), `Missing tool declaration: ${requiredTool}`);
+    assert.equal('parameters' in request.tools[0].functionDeclarations.find(({ name }) => name === 'list_categories'), false);
+    assert.equal('parameters' in request.tools[0].functionDeclarations.find(({ name }) => name === 'undo_last_change'), false);
+    const sizeAvailability = request.tools[0].functionDeclarations
+      .find(({ name }) => name === 'create_product_draft')
+      .parameters.properties.colors.items.properties.sizeAvailability;
+    assert.equal(sizeAvailability.type, 'array');
+    assert.equal(request.tools[0].functionDeclarations.find(({ name }) => name === 'update_store_content').parameters.properties.value.type, 'string');
     const searchTool = request.tools[0].functionDeclarations.find(({ name }) => name === 'search_products');
     assert.equal(searchTool.parameters.required, undefined);
     assert.equal(request.tools[0].functionDeclarations.find(({ name }) => name === 'list_products').name, 'list_products');
-    assert.deepEqual(request.tools[0].functionDeclarations.find(({ name }) => name === 'update_store_content').parameters.properties.value.anyOf.map(({ type }) => type), ['object', 'array', 'string', 'boolean', 'number']);
     assert.equal(request.generationConfig.maxOutputTokens, 4096);
     assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
     return new Response(JSON.stringify({
@@ -406,6 +423,64 @@ test('Gemini retries transient failures and falls back to the configured backup 
     });
     assert.equal(timeoutAttempts, 3);
     assert.equal(timeoutResult.candidates[0].content.parts[0].text, 'fallback after timeout');
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('Gemini schema errors retain provider details and do not retry an identical fallback request', async () => {
+  const previousFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response(JSON.stringify({
+      error: { message: 'Invalid JSON payload: parameters.properties.value.properties must contain at least one entry.' },
+    }), { status: 400 });
+  };
+  try {
+    await assert.rejects(
+      requestGemini({
+        apiKey: 'secret-test-key',
+        model: DEFAULT_GEMINI_MODEL,
+        fallbackModel: 'backup-model',
+        timeoutMs: 100,
+        payload: {},
+      }),
+      (error) => error.status === 502
+        && error.code === 'GEMINI_BAD_REQUEST'
+        && error.providerStatus === 400
+        && error.debugDetails.includes('properties must contain at least one entry'),
+    );
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('exhausted primary and fallback failures report both upstream causes', async () => {
+  const previousFetch = globalThis.fetch;
+  const requestedModels = [];
+  globalThis.fetch = async (url) => {
+    requestedModels.push(url.includes('backup-model') ? 'backup-model' : 'primary-model');
+    return new Response(JSON.stringify({
+      error: { message: requestedModels.at(-1) === 'backup-model' ? 'fallback unavailable' : 'primary overloaded' },
+    }), { status: 503 });
+  };
+  try {
+    await assert.rejects(
+      requestGemini({
+        apiKey: 'key',
+        model: 'primary-model',
+        fallbackModel: 'backup-model',
+        timeoutMs: 100,
+        payload: {},
+      }),
+      (error) => error.status === 503
+        && error.code === 'GEMINI_UPSTREAM_FAILURE'
+        && error.debugDetails.includes('primary overloaded')
+        && error.debugDetails.includes('fallback unavailable'),
+    );
+    assert.deepEqual(requestedModels, ['primary-model', 'primary-model', 'primary-model', 'backup-model']);
   } finally {
     globalThis.fetch = previousFetch;
   }

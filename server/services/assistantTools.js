@@ -2,6 +2,12 @@ import { z } from 'zod';
 
 const ASSISTANT_DB_TIMEOUT_MS = 5000;
 const CONTEXT_CACHE_TTL_MS = 60_000;
+const sizeAvailabilitySchema = z.union([
+  z.array(z.object({ size: z.string().trim().max(80), available: z.boolean() }).strict())
+    .max(30)
+    .transform((entries) => Object.fromEntries(entries.map(({ size, available }) => [size, available]))),
+  z.record(z.string().max(80), z.boolean()),
+]);
 
 export const assistantWebUrl = z.string().url().refine((value) => {
   const url = new URL(value);
@@ -61,7 +67,7 @@ const schemas = {
       customColor: z.string().trim().max(40).optional(),
       images: z.array(webUrl).max(30).optional(),
       media: z.array(z.object({ type: z.enum(['image', 'video']), url: webUrl }).strict()).max(30).optional(),
-      sizeAvailability: z.record(z.string().max(80), z.boolean()).optional(),
+      sizeAvailability: sizeAvailabilitySchema.optional(),
     }).strict()).max(30).optional(),
   }).strict(),
   publish_product: z.object({ product_id: z.number().int().positive() }).strict(),
@@ -87,7 +93,7 @@ const schemas = {
       customColor: z.string().trim().max(40).optional(),
       images: z.array(webUrl).max(30).optional(),
       media: z.array(z.object({ type: z.enum(['image', 'video']), url: webUrl }).strict()).max(30).optional(),
-      sizeAvailability: z.record(z.string().max(80), z.boolean()).optional(),
+      sizeAvailability: sizeAvailabilitySchema.optional(),
     }).strict()).max(30).optional(),
   }).strict().refine((data) => Object.keys(data).some((key) => key !== 'product_id'), 'أدخل حقلاً واحداً على الأقل للتعديل.'),
   attach_product_media: z.object({
@@ -151,29 +157,29 @@ const schemas = {
 const toolDefinitions = [
   { name: 'get_store_summary', description: 'عرض ملخص المبيعات والطلبات والمخزون المنخفض للفترة المحددة.', parameters: { type: 'object', properties: { period: { type: 'string', enum: ['7d', '30d', '90d'] } }, required: ['period'], additionalProperties: false } },
   { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف. اترك query فارغاً أو احذفه لعرض كل المنتجات.', parameters: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false } },
-  { name: 'list_products', description: 'عرض المنتجات مع الأسماء والأسعار والمخزون والحالة ومعرف التصنيف. استخدمها لطلبات كل المنتجات أو قوائم الأسعار؛ أضف status أو limit فقط عند طلبهما.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'published'] }, limit: { type: 'integer', minimum: 1, maximum: 500 } }, additionalProperties: false } },
-  { name: 'list_categories', description: 'عرض التصنيفات المتاحة ومعرفاتها الحالية.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'list_products', description: 'عرض المنتجات مع الأسماء والأسعار والمخزون والحالة ومعرف التصنيف. استخدمها لطلبات كل المنتجات أو قوائم الأسعار؛ أضف status أو limit فقط عند طلبهما.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'published'] }, limit: { type: 'integer' } }, additionalProperties: false } },
+  { name: 'list_categories', description: 'عرض التصنيفات المتاحة ومعرفاتها الحالية.' },
   { name: 'get_site_settings', description: 'قراءة إعدادات الواجهة أو المحتوى أو الولاء أو عجلة الحظ الحالية.', parameters: { type: 'object', properties: { section: { type: 'string', enum: ['storefront', 'content', 'loyalty', 'wheel'] } }, additionalProperties: false } },
-  { name: 'create_product_draft', description: 'اقتراح إنشاء مسودة منتج بكل التفاصيل: الأسعار والخصم والنوع والشارة والألوان والمقاسات والوسائط.', parameters: { type: 'object', properties: { name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, image_urls: { type: 'array', items: { type: 'string' } }, video_url: { type: 'string' }, original_price: { type: 'number' }, product_type: { type: 'string' }, badge: { type: 'string' }, color_name: { type: 'string' }, sizes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' } }, required: ['name', 'available'] } }, colors: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' }, image: { type: 'string' }, customColor: { type: 'string' }, images: { type: 'array', items: { type: 'string' } }, media: { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: ['image', 'video'] }, url: { type: 'string' } }, required: ['type', 'url'] } }, sizeAvailability: { type: 'object', additionalProperties: { type: 'boolean' } } }, required: ['name', 'available'] } } }, required: ['name', 'price', 'description', 'category_id', 'stock', 'image_urls'], additionalProperties: false } },
+  { name: 'create_product_draft', description: 'اقتراح إنشاء مسودة منتج بكل التفاصيل: الأسعار والخصم والنوع والشارة والألوان والمقاسات والوسائط.', parameters: { type: 'object', properties: { name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, image_urls: { type: 'array', items: { type: 'string' } }, video_url: { type: 'string' }, original_price: { type: 'number' }, product_type: { type: 'string' }, badge: { type: 'string' }, color_name: { type: 'string' }, sizes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' } }, required: ['name', 'available'] } }, colors: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' }, image: { type: 'string' }, customColor: { type: 'string' }, images: { type: 'array', items: { type: 'string' } }, media: { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: ['image', 'video'] }, url: { type: 'string' } }, required: ['type', 'url'] } }, sizeAvailability: { type: 'array', items: { type: 'object', properties: { size: { type: 'string' }, available: { type: 'boolean' } }, required: ['size', 'available'] } } }, required: ['name', 'available'] } } }, required: ['name', 'price', 'description', 'category_id', 'stock', 'image_urls'], additionalProperties: false } },
   { name: 'publish_product', description: 'اقتراح نشر مسودة منتج بعد معاينة التغيير.', parameters: { type: 'object', properties: { product_id: { type: 'integer' } }, required: ['product_id'], additionalProperties: false } },
-  { name: 'update_product', description: 'اقتراح تعديل كل تفاصيل المنتج المدعومة، بما فيها الاسم والسعر والخصم والوصف والتصنيف والنوع والمخزون والشارة والألوان والمقاسات والأرشفة.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, nameAr: { type: 'string' }, price: { type: 'number' }, originalPrice: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, productType: { type: 'string' }, colorName: { type: 'string' }, badge: { type: 'string' }, stock: { type: 'integer' }, is_active: { type: 'boolean' }, isArchived: { type: 'boolean' }, sizes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' } }, required: ['name', 'available'] } }, colors: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' }, image: { type: 'string' }, customColor: { type: 'string' }, images: { type: 'array', items: { type: 'string' } }, media: { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: ['image', 'video'] }, url: { type: 'string' } }, required: ['type', 'url'] } }, sizeAvailability: { type: 'object', additionalProperties: { type: 'boolean' } } }, required: ['name', 'available'] } } }, required: ['product_id'], additionalProperties: false } },
+  { name: 'update_product', description: 'اقتراح تعديل كل تفاصيل المنتج المدعومة، بما فيها الاسم والسعر والخصم والوصف والتصنيف والنوع والمخزون والشارة والألوان والمقاسات والأرشفة.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, name: { type: 'string' }, nameAr: { type: 'string' }, price: { type: 'number' }, originalPrice: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, productType: { type: 'string' }, colorName: { type: 'string' }, badge: { type: 'string' }, stock: { type: 'integer' }, is_active: { type: 'boolean' }, isArchived: { type: 'boolean' }, sizes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' } }, required: ['name', 'available'] } }, colors: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' }, image: { type: 'string' }, customColor: { type: 'string' }, images: { type: 'array', items: { type: 'string' } }, media: { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: ['image', 'video'] }, url: { type: 'string' } }, required: ['type', 'url'] } }, sizeAvailability: { type: 'array', items: { type: 'object', properties: { size: { type: 'string' }, available: { type: 'boolean' } }, required: ['size', 'available'] } } }, required: ['name', 'available'] } } }, required: ['product_id'], additionalProperties: false } },
   { name: 'attach_product_media', description: 'اقتراح إرفاق صور أو فيديو إلى منتج.', parameters: { type: 'object', properties: { product_id: { type: 'integer' }, media_urls: { type: 'array', items: { type: 'string' } }, set_main_url: { type: 'string' } }, required: ['product_id', 'media_urls'], additionalProperties: false } },
   { name: 'update_banner', description: 'اقتراح تحديث صورة/فيديو ومحتوى بانر الواجهة الرئيسية.', parameters: { type: 'object', properties: { slot: { type: 'string', enum: ['hero'] }, media_url: { type: 'string' }, media_type: { type: 'string', enum: ['image', 'video'] }, link_url: { type: 'string' }, headline: { type: 'string' }, subheadline: { type: 'string' } }, required: ['slot', 'media_url', 'media_type'], additionalProperties: false } },
-  { name: 'update_site_setting', description: 'اقتراح تعديل إعداد storefront مسموح به فقط.', parameters: { type: 'object', properties: { key: { type: 'string', enum: ['promo_bar', 'contact', 'sections'] }, value: { type: 'object' } }, required: ['key', 'value'], additionalProperties: false } },
+  { name: 'update_site_setting', description: 'اقتراح تعديل إعداد storefront مسموح به فقط. أرسل value كسلسلة JSON لكائن الإعداد.', parameters: { type: 'object', properties: { key: { type: 'string', enum: ['promo_bar', 'contact', 'sections'] }, value: { type: 'string' } }, required: ['key', 'value'], additionalProperties: false } },
   { name: 'create_category', description: 'إنشاء تصنيف/نوع منتج جديد مع معاينة قبل الحفظ.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false } },
   { name: 'rename_category', description: 'إعادة تسمية تصنيف/نوع منتج وتحديث المنتجات المرتبطة به بعد التأكيد.', parameters: { type: 'object', properties: { name: { type: 'string' }, new_name: { type: 'string' } }, required: ['name', 'new_name'], additionalProperties: false } },
   { name: 'delete_category', description: 'حذف تصنيف/نوع منتج غير مستخدم من إعدادات المتجر بعد التأكيد.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false } },
-  { name: 'list_orders', description: 'قراءة الطلبات وتفاصيلها، مع مرشح حالة وحد أقصى اختياري.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['new', 'cancelled', 'postponed', 'delivered', 'exchanged'] }, limit: { type: 'integer', minimum: 1, maximum: 200 } }, additionalProperties: false } },
+  { name: 'list_orders', description: 'قراءة الطلبات وتفاصيلها، مع مرشح حالة وحد أقصى اختياري.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['new', 'cancelled', 'postponed', 'delivered', 'exchanged'] }, limit: { type: 'integer' } }, additionalProperties: false } },
   { name: 'update_order_status', description: 'اقتراح تغيير حالة طلب؛ لا يتغير حتى تأكيد المالك.', parameters: { type: 'object', properties: { order_id: { type: 'integer' }, status: { type: 'string', enum: ['new', 'cancelled', 'postponed', 'delivered', 'exchanged'] } }, required: ['order_id', 'status'], additionalProperties: false } },
   { name: 'update_order_details', description: 'اقتراح تعديل اسم العميل أو هاتفه أو عنوانه أو منطقته في الطلب بعد معاينة التغيير.', parameters: { type: 'object', properties: { order_id: { type: 'integer' }, customer_name: { type: 'string' }, customer_phone: { type: 'string' }, customer_address: { type: 'string' }, region: { type: 'string' } }, required: ['order_id'], additionalProperties: false } },
-  { name: 'get_admin_activity', description: 'قراءة تفاعلات العملاء: التعليقات والإعجابات والحفظ ورسائل المتجر.', parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['all', 'comments', 'likes', 'saves', 'feedback'] }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, additionalProperties: false } },
+  { name: 'get_admin_activity', description: 'قراءة تفاعلات العملاء: التعليقات والإعجابات والحفظ ورسائل المتجر.', parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['all', 'comments', 'likes', 'saves', 'feedback'] }, limit: { type: 'integer' } }, additionalProperties: false } },
   { name: 'moderate_product_comment', description: 'اقتراح اعتماد تعليق منتج أو إخفائه بعد تأكيد المالك.', parameters: { type: 'object', properties: { comment_id: { type: 'string' }, approved: { type: 'boolean' } }, required: ['comment_id', 'approved'], additionalProperties: false } },
   { name: 'delete_product_comment', description: 'اقتراح حذف تعليق مع حفظ حالته السابقة لسجل المراجعة والتراجع.', parameters: { type: 'object', properties: { comment_id: { type: 'string' } }, required: ['comment_id'], additionalProperties: false } },
-  { name: 'update_store_content', description: 'اقتراح تعديل حقل محدد من محتوى الواجهة: النصوص، الهيرو، القصص، السياسات، المجموعات، الشروحات أو الريلز. أرسل value بنوعه الأصلي: نص أو رقم أو منطقي أو مصفوفة أو كائن.', parameters: { type: 'object', properties: { key: { type: 'string', enum: ['offersEnabled', 'productTypes', 'productTypeCovers', 'storeLogo', 'whatsappNumber', 'feedbackEmail', 'tutorialsConfigured', 'reelsConfigured', 'tutorials', 'reels', 'collectionVideo', 'policies', 'collections', 'hero', 'story'] }, value: { anyOf: [{ type: 'object' }, { type: 'array' }, { type: 'string' }, { type: 'boolean' }, { type: 'number' }] } }, required: ['key', 'value'], additionalProperties: false } },
-  { name: 'update_loyalty_config', description: 'اقتراح تعديل قواعد كسب واستبدال نقاط الولاء والحملات بعد التحقق والمعاينة.', parameters: { type: 'object', properties: { value: { type: 'object' } }, required: ['value'], additionalProperties: false } },
-  { name: 'update_wheel_config', description: 'اقتراح تعديل عجلة الحظ والشرائح والجوائز والاحتمالات بعد التحقق والمعاينة.', parameters: { type: 'object', properties: { value: { type: 'object' } }, required: ['value'], additionalProperties: false } },
+  { name: 'update_store_content', description: 'اقتراح تعديل حقل محدد من محتوى الواجهة. value نص يحتوي JSON عند تعديل قيمة غير نصية (مثال: "true" أو "[\\"عبايات\\"]" أو "{\\"title\\":\\"نص\\"}").', parameters: { type: 'object', properties: { key: { type: 'string', enum: ['offersEnabled', 'productTypes', 'productTypeCovers', 'storeLogo', 'whatsappNumber', 'feedbackEmail', 'tutorialsConfigured', 'reelsConfigured', 'tutorials', 'reels', 'collectionVideo', 'policies', 'collections', 'hero', 'story'] }, value: { type: 'string' } }, required: ['key', 'value'], additionalProperties: false } },
+  { name: 'update_loyalty_config', description: 'اقتراح تعديل قواعد كسب واستبدال نقاط الولاء والحملات. أرسل value كسلسلة JSON لكائن الإعداد.', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } },
+  { name: 'update_wheel_config', description: 'اقتراح تعديل عجلة الحظ والشرائح والجوائز والاحتمالات. أرسل value كسلسلة JSON لكائن الإعداد.', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } },
   { name: 'prepare_store_notification', description: 'إنشاء معاينة إشعار لجميع المشتركين؛ لن يرسل إلا بعد تأكيد المالك.', parameters: { type: 'object', properties: { title: { type: 'string' }, message: { type: 'string' } }, required: ['message'], additionalProperties: false } },
-  { name: 'undo_last_change', description: 'اقتراح التراجع عن آخر تعديل مسجل؛ يتطلب تأكيداً.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'undo_last_change', description: 'اقتراح التراجع عن آخر تعديل مسجل؛ يتطلب تأكيداً.' },
 ];
 
 const settingSchemas = {
@@ -277,6 +283,21 @@ const contentSchemas = {
     }).strict()).max(20),
   }).strict(),
 };
+
+function parseJsonSchemaValue(schema, value) {
+  const direct = schema.safeParse(value);
+  if (direct.success) return direct.data;
+  if (typeof value !== 'string') return schema.parse(value);
+  try {
+    return schema.parse(JSON.parse(value));
+  } catch {
+    return schema.parse(value);
+  }
+}
+
+function parseStoreContentValue(key, value) {
+  return parseJsonSchemaValue(contentSchemas[key], value);
+}
 
 const loyaltyConfigSchema = z.object({
   pointsPerCurrency: z.number().finite().min(0).max(1000),
@@ -907,7 +928,7 @@ async function runTool(name, input, context) {
     return createSettingPending(context, name, 'hero', nextHero, { title: 'تحديث بانر الواجهة', before: currentHero, after: nextHero });
   }
   if (name === 'update_site_setting') {
-    const value = settingSchemas[args.key].parse(args.value);
+    const value = parseJsonSchemaValue(settingSchemas[args.key], args.value);
     const settings = batchState?.settings || await loadSiteSettings(supabase);
     const current = settings.find((setting) => setting.key === args.key)?.value;
     return createSettingPending(context, name, args.key, value, {
@@ -1009,7 +1030,7 @@ async function runTool(name, input, context) {
     });
   }
   if (name === 'update_store_content') {
-    const value = contentSchemas[args.key].parse(args.value);
+    const value = parseStoreContentValue(args.key, args.value);
     const content = await getWriteStoreValue(context, 'site_content');
     const next = { ...content, [args.key]: value };
     return createStoreValuePending(context, name, 'site_content', next, {
@@ -1020,7 +1041,7 @@ async function runTool(name, input, context) {
   }
   if (name === 'update_loyalty_config' || name === 'update_wheel_config') {
     const key = name === 'update_loyalty_config' ? 'loyalty_config' : 'wheel_config';
-    const value = (name === 'update_loyalty_config' ? loyaltyConfigSchema : wheelConfigSchema).parse(args.value);
+    const value = parseJsonSchemaValue(name === 'update_loyalty_config' ? loyaltyConfigSchema : wheelConfigSchema, args.value);
     const current = await loadStoreValue(supabase, key);
     return createStoreValuePending(context, name, key, value, {
       title: name === 'update_loyalty_config' ? 'تحديث قواعد الولاء والحملات' : 'تحديث شرائح وجوائز عجلة الحظ',
