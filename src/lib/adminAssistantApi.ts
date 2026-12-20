@@ -1,5 +1,5 @@
 import { supabase } from './supabase';
-import { invalidateAssistantStoreCaches } from './api';
+import { getBackendBaseUrl, invalidateAssistantStoreCaches } from './api';
 
 export type AssistantPendingAction = {
   id: string;
@@ -24,19 +24,6 @@ export type AssistantReply = {
   pending_action?: AssistantPendingAction;
 };
 
-function getBackendUrl() {
-  if (!import.meta.env.DEV) return window.location.origin;
-  const configured = import.meta.env.VITE_BACKEND_URL?.trim();
-  if (!configured) return 'http://localhost:3001';
-  try {
-    const url = new URL(configured);
-    if (url.hostname === 'supabase.co' || url.hostname.endsWith('.supabase.co')) return 'http://localhost:3001';
-    return url.origin;
-  } catch {
-    return 'http://localhost:3001';
-  }
-}
-
 async function request<T>(path: string, body: unknown) {
   const { data, error } = await supabase.auth.getSession();
   if (error) throw error;
@@ -44,7 +31,7 @@ async function request<T>(path: string, body: unknown) {
   if (!token) throw new Error('انتهت جلسة الدخول. سجّل الدخول مجدداً.');
   let response: Response;
   try {
-    response = await fetch(`${getBackendUrl()}${path}`, {
+    response = await fetch(`${getBackendBaseUrl()}${path}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -108,7 +95,7 @@ export async function transcribeArabicAudio(blob: Blob) {
   if (!token) throw new Error('انتهت جلسة الدخول. سجّل الدخول مجدداً.');
   let response: Response;
   try {
-    response = await fetch(`${getBackendUrl()}/api/admin/assistant/transcribe`, {
+    response = await fetch(`${getBackendBaseUrl()}/api/admin/assistant/transcribe`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': blob.type || 'audio/webm' },
       body: blob,

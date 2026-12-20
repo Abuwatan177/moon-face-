@@ -54,27 +54,25 @@ const defaultWheelConfig: WheelConfig = {
     { id: 'gift', label: 'خصم 20%', probability: 25, rewardType: 'discount', rewardValue: 20, color: '#563C2E' },
   ],
 };
-function resolveBackendUrl() {
-  if (!import.meta.env.DEV) {
-    return window.location.hostname === 'moon-face.com'
-      ? 'https://www.moon-face.com'
-      : window.location.origin;
-  }
-
-  const fallback = 'http://localhost:3001';
+export function getBackendBaseUrl() {
+  const fallback = import.meta.env.DEV
+    ? 'http://localhost:3001'
+    : window.location.origin;
   const configured = import.meta.env.VITE_BACKEND_URL?.trim();
   if (!configured) return fallback;
 
   try {
     const configuredUrl = new URL(configured);
-    if (configuredUrl.hostname === 'supabase.co' || configuredUrl.hostname.endsWith('.supabase.co')) return fallback;
+    if (!['http:', 'https:'].includes(configuredUrl.protocol)
+      || configuredUrl.hostname === 'supabase.co'
+      || configuredUrl.hostname.endsWith('.supabase.co')) return fallback;
     return configuredUrl.origin;
   } catch {
     return fallback;
   }
 }
 
-const backendUrl = resolveBackendUrl().replace(/\/+$/, '');
+const backendUrl = getBackendBaseUrl().replace(/\/+$/, '');
 
 function isBackendUnavailableError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error ?? '');

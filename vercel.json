@@ -22,6 +22,9 @@
     },
     "api/admin/assistant/confirm.js": {
       "maxDuration": 90
+    },
+    "api/upload-r2-image.js": {
+      "maxDuration": 60
     }
   },
   "rewrites": [
