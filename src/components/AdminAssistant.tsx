@@ -465,7 +465,7 @@ export default function AdminAssistant() {
           }}
         >
           <header className="flex items-center justify-between bg-[#563C2E] px-4 py-3 text-white">
-            <div className="flex items-center gap-2"><Bot size={20} /><div><h2 className="font-bold">مساعد المتجر</h2><p className="text-[11px] text-white/75">خاص بمالك المتجر</p></div></div>
+            <div className="flex items-center gap-2"><Bot size={20} /><div><h2 className="font-bold">مساعد المتجر</h2><p className="text-[11px] text-white/75"> </p></div></div>
             <div className="flex items-center gap-1">
               <button type="button" disabled={busy} onClick={() => void undo()} className="grid size-11 place-items-center rounded-lg hover:bg-white/10 disabled:opacity-50" aria-label="التراجع عن آخر تغيير" title="التراجع عن آخر تغيير"><Undo2 size={17} /></button>
               <button type="button" onClick={() => { speech.cancel(); setOpen(false); }} className="grid size-11 place-items-center rounded-lg hover:bg-white/10" aria-label="تصغير المساعد"><ChevronDown size={20} /></button>
@@ -539,7 +539,7 @@ export default function AdminAssistant() {
               </button>
               <button type="submit" disabled={busy || (!message.trim() && !attachments.some((item) => item.url))} aria-label="إرسال" className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#563C2E] text-white active:scale-95 disabled:opacity-40"><Send size={17} /></button>
             </div>
-            <p className="text-[10px] text-[#827d6d]">الصور والفيديوهات تُرفع إلى التخزين أولاً؛ لن تُرسل الملفات نفسها إلى المساعد.</p>
+            <p className="text-[10px] text-[#827d6d]"></p>
           </form>
         </section>
       )}
