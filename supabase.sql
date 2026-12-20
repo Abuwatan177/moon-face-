@@ -169,18 +169,26 @@ begin
     raise exception 'Store owner access required' using errcode = '42501';
   end if;
 
-  if p_target_table = 'store_settings' and p_target_id = 'products' then
-    if pg_catalog.jsonb_typeof(p_new_state) is distinct from 'array' then
+  if p_target_table = 'store_settings'
+    and p_target_id in ('products', 'site_content', 'loyalty_config', 'wheel_config') then
+    if p_target_id = 'products' and pg_catalog.jsonb_typeof(p_new_state) is distinct from 'array' then
       raise exception 'Invalid product catalog';
+    elsif p_target_id <> 'products' and p_new_state is not null
+      and pg_catalog.jsonb_typeof(p_new_state) is distinct from 'object' then
+      raise exception 'Invalid store setting';
     end if;
-    select value into current_state from public.store_settings where key = 'products' for update;
-    current_state := coalesce(current_state, '[]'::jsonb);
+    select value into current_state from public.store_settings where key = p_target_id for update;
+    if p_target_id = 'products' then current_state := coalesce(current_state, '[]'::jsonb); end if;
     if current_state is distinct from p_previous_state then
       raise exception 'Store data changed since preview' using errcode = '40001';
     end if;
-    insert into public.store_settings (key, value, updated_at)
-    values ('products', p_new_state, pg_catalog.now())
-    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+    if p_new_state is null then
+      delete from public.store_settings where key = p_target_id;
+    else
+      insert into public.store_settings (key, value, updated_at)
+      values (p_target_id, p_new_state, pg_catalog.now())
+      on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+    end if;
   elsif p_target_table = 'site_settings' and p_target_id in ('promo_bar', 'contact', 'sections', 'hero') then
     select pg_catalog.jsonb_build_object('section', section, 'value', value)
       into current_state from public.site_settings where key = p_target_id for update;
@@ -199,6 +207,76 @@ begin
       values (p_target_id, 'storefront', p_new_state->'value', pg_catalog.now())
       on conflict (key) do update
       set section = excluded.section, value = excluded.value, updated_at = excluded.updated_at;
+    end if;
+  elsif p_target_table = 'orders' and p_action_type = 'update_order_status' then
+    if p_target_id !~ '^[0-9]+$'
+      or p_new_state->>'status' not in ('new', 'cancelled', 'postponed', 'delivered', 'exchanged') then
+      raise exception 'Invalid order update';
+    end if;
+    select pg_catalog.jsonb_build_object('status', status)
+      into current_state from public.orders where id = p_target_id::bigint for update;
+    if current_state is distinct from p_previous_state then
+      raise exception 'Store data changed since preview' using errcode = '40001';
+    end if;
+    update public.orders set status = p_new_state->>'status' where id = p_target_id::bigint;
+    if not found then raise exception 'Order not found'; end if;
+  elsif p_target_table = 'orders' and p_action_type = 'update_order_details' then
+    if p_target_id !~ '^[0-9]+$'
+      or pg_catalog.jsonb_typeof(p_new_state) is distinct from 'object'
+      or not (p_new_state ?& array['customer_name', 'customer_phone', 'customer_address', 'region'])
+      or (p_new_state - array['customer_name', 'customer_phone', 'customer_address', 'region']) <> '{}'::jsonb then
+      raise exception 'Invalid order details';
+    end if;
+    select pg_catalog.jsonb_build_object(
+      'customer_name', customer_name,
+      'customer_phone', customer_phone,
+      'customer_address', customer_address,
+      'region', region
+    ) into current_state from public.orders where id = p_target_id::bigint for update;
+    if current_state is distinct from p_previous_state then
+      raise exception 'Store data changed since preview' using errcode = '40001';
+    end if;
+    update public.orders
+      set customer_name = p_new_state->>'customer_name',
+          customer_phone = p_new_state->>'customer_phone',
+          customer_address = p_new_state->>'customer_address',
+          region = p_new_state->>'region'
+      where id = p_target_id::bigint;
+    if not found then raise exception 'Order not found'; end if;
+  elsif p_target_table = 'product_comments'
+    and p_action_type in ('moderate_product_comment', 'delete_product_comment') then
+    if p_target_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' then
+      raise exception 'Invalid comment id';
+    end if;
+    select pg_catalog.to_jsonb(comment_row)
+      into current_state from public.product_comments as comment_row where id = p_target_id::uuid for update;
+    if current_state is distinct from p_previous_state then
+      raise exception 'Store data changed since preview' using errcode = '40001';
+    end if;
+    if p_new_state is null then
+      delete from public.product_comments where id = p_target_id::uuid;
+    elsif pg_catalog.jsonb_typeof(p_new_state) = 'object'
+      and (p_new_state->>'id')::uuid = p_target_id::uuid
+      and p_new_state ? 'is_approved' then
+      if current_state is null then
+        insert into public.product_comments (id, user_id, product_id, display_name, body, rating, is_approved, created_at)
+        values (
+          p_target_id::uuid,
+          nullif(p_new_state->>'user_id', '')::uuid,
+          (p_new_state->>'product_id')::bigint,
+          p_new_state->>'display_name',
+          p_new_state->>'body',
+          nullif(p_new_state->>'rating', '')::smallint,
+          (p_new_state->>'is_approved')::boolean,
+          coalesce(nullif(p_new_state->>'created_at', '')::timestamptz, pg_catalog.now())
+        );
+      else
+        update public.product_comments
+        set is_approved = (p_new_state->>'is_approved')::boolean
+        where id = p_target_id::uuid;
+      end if;
+    else
+      raise exception 'Invalid comment state';
     end if;
   else
     raise exception 'Unsupported assistant target';
@@ -262,12 +340,23 @@ begin
   loop
     if pending_action.action_type not in (
       'create_product_draft', 'publish_product', 'update_product', 'attach_product_media',
-      'update_banner', 'update_site_setting'
+      'update_banner', 'update_site_setting', 'create_category', 'rename_category', 'delete_category',
+      'update_order_status', 'moderate_product_comment', 'delete_product_comment',
+      'update_order_details',
+      'update_store_content', 'update_loyalty_config', 'update_wheel_config'
     ) then
       raise exception 'Unsupported action in assistant batch' using errcode = 'P0001';
     end if;
-    if pending_action.payload->>'targetTable' not in ('store_settings', 'site_settings')
-      or pending_action.payload->>'targetId' not in ('products', 'promo_bar', 'contact', 'sections', 'hero') then
+    if not (
+      (pending_action.payload->>'targetTable' = 'store_settings'
+        and pending_action.payload->>'targetId' in ('products', 'site_content', 'loyalty_config', 'wheel_config'))
+      or (pending_action.payload->>'targetTable' = 'site_settings'
+        and pending_action.payload->>'targetId' in ('promo_bar', 'contact', 'sections', 'hero'))
+      or (pending_action.payload->>'targetTable' = 'orders'
+        and pending_action.payload->>'targetId' ~ '^[0-9]+$')
+      or (pending_action.payload->>'targetTable' = 'product_comments'
+        and pending_action.payload->>'targetId' ~* '^[0-9a-f-]{36}$')
+    ) then
       raise exception 'Unsupported assistant batch target' using errcode = 'P0001';
     end if;
 
@@ -310,27 +399,32 @@ begin
 
   select * into last_change
   from public.change_logs
-  where id = p_change_id and actor_id = p_actor_id and undone_at is null and action_type <> 'undo'
+  where id = p_change_id and actor_id = p_actor_id and undone_at is null and action_type not in ('undo', 'notification_sent')
   limit 1
   for update;
   if not found then return null; end if;
   if exists (
     select 1 from public.change_logs later
-    where later.actor_id = p_actor_id and later.undone_at is null and later.action_type <> 'undo'
+    where later.actor_id = p_actor_id and later.undone_at is null and later.action_type not in ('undo', 'notification_sent')
       and (later.created_at, later.id) > (last_change.created_at, last_change.id)
   ) then
     raise exception 'A newer store change exists; request a fresh undo preview';
   end if;
 
-  if last_change.target_table = 'store_settings' and last_change.target_id = 'products' then
-    select value into current_state from public.store_settings where key = 'products' for update;
-    current_state := coalesce(current_state, '[]'::jsonb);
+  if last_change.target_table = 'store_settings'
+    and last_change.target_id in ('products', 'site_content', 'loyalty_config', 'wheel_config') then
+    select value into current_state from public.store_settings where key = last_change.target_id for update;
+    if last_change.target_id = 'products' then current_state := coalesce(current_state, '[]'::jsonb); end if;
     if current_state is distinct from last_change.new_state then
       raise exception 'Store data changed since the last change';
     end if;
-    insert into public.store_settings (key, value, updated_at)
-    values ('products', last_change.previous_state, pg_catalog.now())
-    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+    if last_change.previous_state is null then
+      delete from public.store_settings where key = last_change.target_id;
+    else
+      insert into public.store_settings (key, value, updated_at)
+      values (last_change.target_id, last_change.previous_state, pg_catalog.now())
+      on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at;
+    end if;
   elsif last_change.target_table = 'site_settings'
     and last_change.target_id in ('promo_bar', 'contact', 'sections', 'hero') then
     select pg_catalog.jsonb_build_object('section', section, 'value', value)
@@ -350,6 +444,59 @@ begin
       )
       on conflict (key) do update
       set section = excluded.section, value = excluded.value, updated_at = excluded.updated_at;
+    end if;
+  elsif last_change.target_table = 'orders'
+    and last_change.action_type in ('update_order_status', 'update_order_details') then
+    if last_change.action_type = 'update_order_status' then
+      select pg_catalog.jsonb_build_object('status', status)
+        into current_state from public.orders where id = last_change.target_id::bigint for update;
+      if current_state is distinct from last_change.new_state then
+        raise exception 'Store data changed since the last change';
+      end if;
+      update public.orders set status = last_change.previous_state->>'status'
+      where id = last_change.target_id::bigint;
+    else
+      select pg_catalog.jsonb_build_object(
+        'customer_name', customer_name,
+        'customer_phone', customer_phone,
+        'customer_address', customer_address,
+        'region', region
+      ) into current_state from public.orders where id = last_change.target_id::bigint for update;
+      if current_state is distinct from last_change.new_state then
+        raise exception 'Store data changed since the last change';
+      end if;
+      update public.orders
+        set customer_name = last_change.previous_state->>'customer_name',
+            customer_phone = last_change.previous_state->>'customer_phone',
+            customer_address = last_change.previous_state->>'customer_address',
+            region = last_change.previous_state->>'region'
+        where id = last_change.target_id::bigint;
+    end if;
+  elsif last_change.target_table = 'product_comments'
+    and last_change.action_type in ('moderate_product_comment', 'delete_product_comment') then
+    select pg_catalog.to_jsonb(comment_row)
+      into current_state from public.product_comments as comment_row where id = last_change.target_id::uuid for update;
+    if current_state is distinct from last_change.new_state then
+      raise exception 'Store data changed since the last change';
+    end if;
+    if last_change.previous_state is null then
+      delete from public.product_comments where id = last_change.target_id::uuid;
+    elsif current_state is null then
+      insert into public.product_comments (id, user_id, product_id, display_name, body, rating, is_approved, created_at)
+      values (
+        last_change.target_id::uuid,
+        nullif(last_change.previous_state->>'user_id', '')::uuid,
+        (last_change.previous_state->>'product_id')::bigint,
+        last_change.previous_state->>'display_name',
+        last_change.previous_state->>'body',
+        nullif(last_change.previous_state->>'rating', '')::smallint,
+        (last_change.previous_state->>'is_approved')::boolean,
+        coalesce(nullif(last_change.previous_state->>'created_at', '')::timestamptz, pg_catalog.now())
+      );
+    else
+      update public.product_comments
+      set is_approved = (last_change.previous_state->>'is_approved')::boolean
+      where id = last_change.target_id::uuid;
     end if;
   else
     raise exception 'Unsupported undo target';

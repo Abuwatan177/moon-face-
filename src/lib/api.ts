@@ -149,7 +149,13 @@ function invalidateReadCachePrefix(prefix: string) {
 
 export function invalidateAssistantStoreCaches() {
   invalidateReadCache('products:public');
+  invalidateReadCache('products:archived');
   invalidateReadCache('settings:site-content');
+  invalidateReadCache('settings:loyalty-config');
+  invalidateReadCache('settings:wheel-config');
+  invalidateOrderCaches();
+  invalidateReadCache('owner-activity');
+  invalidateProductFeedback();
 }
 
 function cachedRead<T>(key: string, load: () => Promise<T>, ttl = READ_CACHE_TTL_MS): Promise<T> {

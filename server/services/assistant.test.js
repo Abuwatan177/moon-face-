@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { handleAssistantChat } from './assistant.js';
 import { DEFAULT_GEMINI_MODEL, requestGemini, transcribeGeminiAudio } from './geminiApi.js';
-import { clearAssistantContextCache, getAssistantContext, withAssistantDbTimeout } from './assistantTools.js';
+import { assistantToolDefinitions, clearAssistantContextCache, getAssistantContext, withAssistantDbTimeout } from './assistantTools.js';
 
 function fakeSupabase(catalog = []) {
   return {
@@ -79,12 +79,19 @@ test('assistant uses Gemini function calling and formats tool results without an
     assert.equal(url, `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`);
     assert.equal(options.headers['x-goog-api-key'], 'test-gemini-key');
     const request = JSON.parse(options.body);
-    assert.equal(request.tools[0].functionDeclarations.length, 12);
+    assert.equal(request.tools[0].functionDeclarations.length, assistantToolDefinitions.length);
     assert.equal(request.tools[0].functionDeclarations[0].name, 'get_store_summary');
     assert.equal(request.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
+    const declaredNames = request.tools[0].functionDeclarations.map(({ name }) => name);
+    for (const requiredTool of [
+      'create_category', 'rename_category', 'delete_category', 'list_orders', 'update_order_status', 'update_order_details',
+      'get_admin_activity', 'moderate_product_comment', 'delete_product_comment', 'update_store_content',
+      'update_loyalty_config', 'update_wheel_config', 'prepare_store_notification',
+    ]) assert.ok(declaredNames.includes(requiredTool), `Missing tool declaration: ${requiredTool}`);
     const searchTool = request.tools[0].functionDeclarations.find(({ name }) => name === 'search_products');
     assert.equal(searchTool.parameters.required, undefined);
     assert.equal(request.tools[0].functionDeclarations.find(({ name }) => name === 'list_products').name, 'list_products');
+    assert.deepEqual(request.tools[0].functionDeclarations.find(({ name }) => name === 'update_store_content').parameters.properties.value.anyOf.map(({ type }) => type), ['object', 'array', 'string', 'boolean', 'number']);
     assert.equal(request.generationConfig.maxOutputTokens, 4096);
     assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
     return new Response(JSON.stringify({
@@ -239,7 +246,7 @@ test('natural Arabic requests always reach Gemini and execute its selected tools
     const currentMessage = request.contents.at(-1).parts[0].text;
     const scenario = scenarios.find(({ message }) => currentMessage.includes(message));
     assert.ok(scenario, 'Gemini should receive the unmodified current user message.');
-    assert.equal(request.tools[0].functionDeclarations.length, 12);
+    assert.equal(request.tools[0].functionDeclarations.length, assistantToolDefinitions.length);
     if (scenario.message === 'غير سعرهم ل ٦٠') {
       assert.deepEqual(request.contents.slice(-3).map((item) => item.parts[0].text), [
         'المنتج رقم 8',

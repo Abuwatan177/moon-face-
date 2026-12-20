@@ -961,9 +961,13 @@ app.post('/api/admin/assistant/confirm', requireStoreOwnerMiddleware, async (req
   try {
     response.setHeader('Cache-Control', 'no-store');
     if (Array.isArray(request.body?.ids)) {
-      response.json(await confirmAssistantActions(supabase, request.storeOwner.id, request.body.ids));
+      response.json(await confirmAssistantActions(supabase, request.storeOwner.id, request.body.ids, {
+        sendNotification: dispatchStoreNotification,
+      }));
     } else {
-      response.json(await confirmAssistantAction(supabase, request.storeOwner.id, request.body?.id));
+      response.json(await confirmAssistantAction(supabase, request.storeOwner.id, request.body?.id, {
+        sendNotification: dispatchStoreNotification,
+      }));
     }
   } catch (error) {
     next(error);
@@ -1039,56 +1043,63 @@ app.post('/api/admin/assistant/transcribe', requireStoreOwnerMiddleware, parseAs
   }
 });
 
+async function dispatchStoreNotification(title, message) {
+  if (!oneSignalConfigured && !vapidConfigured) {
+    throw Object.assign(new Error('خدمة الإشعارات غير مهيأة على الخادم.'), { status: 503 });
+  }
+  let oneSignalSent = 0;
+  if (oneSignalConfigured) {
+    const pushResponse = await fetch('https://api.onesignal.com/notifications', {
+      method: 'POST',
+      headers: { Authorization: `Key ${ONESIGNAL_REST_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+          app_id: ONESIGNAL_APP_ID,
+          included_segments: ['Total Subscriptions'],
+          headings: { en: title, ar: title },
+          contents: { en: message, ar: message },
+          url: frontendOrigin,
+        }),
+      });
+    const result = await pushResponse.json().catch(() => ({}));
+    if (!pushResponse.ok) {
+      throw Object.assign(new Error('تعذر إرسال الإشعار عبر OneSignal.'), { status: 502 });
+    }
+    oneSignalSent = Number(result.recipients) || 0;
+  }
+
+  let webPushSent = 0;
+  let webPushFailed = 0;
+  if (vapidConfigured) {
+    const { data: subscriptions, error } = await supabase.from('push_subscriptions')
+      .select('endpoint_hash,subscription').limit(10_000);
+    if (error) throw error;
+    for (let index = 0; index < (subscriptions || []).length; index += 40) {
+      const batch = subscriptions.slice(index, index + 40);
+      const results = await Promise.allSettled(batch.map(async (entry) => {
+        try {
+          await webpush.sendNotification(entry.subscription, JSON.stringify({ title, body: message, url: '/' }));
+          webPushSent += 1;
+        } catch (error) {
+          webPushFailed += 1;
+          if (error.statusCode === 404 || error.statusCode === 410) {
+            await supabase.from('push_subscriptions').delete().eq('endpoint_hash', entry.endpoint_hash);
+          }
+        }
+      }));
+      if (results.some((result) => result.status === 'rejected')) webPushFailed += results.filter((result) => result.status === 'rejected').length;
+    }
+  }
+
+  return { oneSignalSent, webPushSent, webPushFailed, sent: oneSignalSent + webPushSent };
+}
+
 app.post('/api/admin/notifications', async (request, response, next) => {
   try {
     await requireStoreOwner(request);
     const title = String(request.body?.title || 'Moon Face').trim().slice(0, 80);
     const message = String(request.body?.message || '').trim();
     if (!message || message.length > 500) return response.status(400).json({ error: 'اكتب نصاً من 1 إلى 500 حرف.' });
-    if (!oneSignalConfigured && !vapidConfigured) return response.status(503).json({ error: 'خدمة الإشعارات غير مهيأة على الخادم.' });
-
-    let oneSignalSent = 0;
-    if (oneSignalConfigured) {
-      const pushResponse = await fetch('https://api.onesignal.com/notifications', {
-        method: 'POST',
-        headers: { Authorization: `Key ${ONESIGNAL_REST_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          app_id: ONESIGNAL_APP_ID,
-included_segments: ['Total Subscriptions'],
-          headings: { en: title, ar: title },
-          contents: { en: message, ar: message },
-          url: frontendOrigin,
-        }),
-      });
-      const result = await pushResponse.json().catch(() => ({}));
-      if (!pushResponse.ok) throw new Error(`OneSignal returned HTTP ${pushResponse.status}.`);
-      oneSignalSent = Number(result.recipients) || 0;
-    }
-
-    let webPushSent = 0;
-    let webPushFailed = 0;
-    if (vapidConfigured) {
-      const { data: subscriptions, error } = await supabase.from('push_subscriptions')
-        .select('endpoint_hash,subscription').limit(10_000);
-      if (error) throw error;
-      for (let index = 0; index < (subscriptions || []).length; index += 40) {
-        const batch = subscriptions.slice(index, index + 40);
-        const results = await Promise.allSettled(batch.map(async (entry) => {
-          try {
-            await webpush.sendNotification(entry.subscription, JSON.stringify({ title, body: message, url: '/' }));
-            webPushSent += 1;
-          } catch (error) {
-            webPushFailed += 1;
-            if (error.statusCode === 404 || error.statusCode === 410) {
-              await supabase.from('push_subscriptions').delete().eq('endpoint_hash', entry.endpoint_hash);
-            }
-          }
-        }));
-        if (results.some((result) => result.status === 'rejected')) webPushFailed += results.filter((result) => result.status === 'rejected').length;
-      }
-    }
-
-    response.json({ ok: true, oneSignalSent, webPushSent, webPushFailed, sent: oneSignalSent + webPushSent });
+    response.json({ ok: true, ...await dispatchStoreNotification(title, message) });
   } catch (error) {
     next(error);
   }

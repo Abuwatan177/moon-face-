@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Archive, Check, ChevronDown, ChevronUp, Download, Eye, GripVertical, ImagePlus, LoaderCircle, Megaphone, Plus, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import type { Product } from '../data/products';
@@ -61,6 +61,30 @@ export default function AdminPanel({ products, onSave, siteContent, onSaveSiteCo
   const [contentSaving, setContentSaving] = useState(false);
   const [contentSaved, setContentSaved] = useState(false);
   const savingProductsRef = useRef(false);
+
+  useEffect(() => setDraft(products), [products]);
+  useEffect(() => setContentDraft(siteContent), [siteContent]);
+  useEffect(() => {
+    const refreshManagedSections = async () => {
+      const results = await Promise.allSettled([
+        loadOrdersFromApi(),
+        loadOwnerActivity(),
+        loadLoyaltyConfig(),
+        loadWheelConfig(),
+        loadArchivedProductsFromApi(),
+      ]);
+      if (results[0].status === 'fulfilled') setOrders(results[0].value as Order[]);
+      if (results[1].status === 'fulfilled') setActivity(results[1].value);
+      if (results[2].status === 'fulfilled') setLoyaltyConfig(results[2].value);
+      if (results[3].status === 'fulfilled') setWheelConfig(results[3].value);
+      if (results[4].status === 'fulfilled') setArchivedProducts(results[4].value);
+      if (results.some((result) => result.status === 'rejected')) {
+        setSaveError('تم تأكيد التغييرات، لكن تعذر تحديث بعض أقسام لوحة الإدارة.');
+      }
+    };
+    window.addEventListener('moon-face:assistant-change-confirmed', refreshManagedSections);
+    return () => window.removeEventListener('moon-face:assistant-change-confirmed', refreshManagedSections);
+  }, []);
 
   const loadOrders = async () => {
     setOrdersLoading(true);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assistantWebUrl, executeAssistantTool } from './assistantTools.js';
+import { assistantWebUrl, confirmAssistantAction, executeAssistantTool } from './assistantTools.js';
 
 function fakeSupabase(catalog) {
   const pending = [];
@@ -154,6 +154,124 @@ test('product updates return a before/after preview and defer mutation', async (
   assert.equal(supabase.pending.length, 1);
   assert.equal(supabase.liveWrites, 0);
   assert.deepEqual(catalog, original);
+});
+
+test('creating a product in a new category returns previews for both changes', async () => {
+  const supabase = fakeSupabase([]);
+  const result = await executeAssistantTool('create_product_draft', {
+    name: 'منتج جديد',
+    price: 45,
+    category_id: 'عبايات',
+    stock: 3,
+    image_urls: ['https://cdn.example.com/product.webp'],
+  }, { supabase, actorId: 'owner-id' });
+
+  assert.deepEqual(result.pending_actions.map(({ type }) => type), ['create_category', 'create_product_draft']);
+  assert.equal(result.pending_actions[0].preview.after.productTypes[0], 'عبايات');
+  assert.equal(result.pending_actions[1].preview.product.status, 'draft');
+  assert.equal(supabase.pending.length, 2);
+  assert.equal(supabase.liveWrites, 0);
+});
+
+test('order status changes and store content updates are staged with before/after previews', async () => {
+  const supabase = fakeSupabase([]);
+  const context = {
+    supabase,
+    actorId: 'owner-id',
+    batchState: {
+      batchId: 'f46b10a0-5034-47a2-9802-445b08a08e18',
+      catalog: [],
+      settings: [],
+      storeValues: { site_content: { offersEnabled: true } },
+      orderStates: { '42': { status: 'new' } },
+      orderDetailsStates: {
+        '42': { customer_name: 'سارة', customer_phone: '0599000000', customer_address: 'رام الله', region: 'الوسط' },
+      },
+      expiredActionsCleaned: false,
+    },
+  };
+  const order = await executeAssistantTool('update_order_status', { order_id: 42, status: 'delivered' }, context);
+  const orderDetails = await executeAssistantTool('update_order_details', { order_id: 42, customer_address: 'البيرة' }, context);
+  const content = await executeAssistantTool('update_store_content', { key: 'offersEnabled', value: false }, context);
+
+  assert.deepEqual(order.pending_action.preview, {
+    title: 'تحديث حالة الطلب #42',
+    before: { status: 'new' },
+    after: { status: 'delivered' },
+  });
+  assert.equal(orderDetails.pending_action.preview.before.customer_address, 'رام الله');
+  assert.equal(orderDetails.pending_action.preview.after.customer_address, 'البيرة');
+  assert.equal(content.pending_action.preview.after, false);
+  assert.equal(supabase.pending.length, 3);
+  assert.equal(supabase.liveWrites, 0);
+  await assert.rejects(
+    executeAssistantTool('update_store_content', { key: 'storeLogo', value: 'javascript:alert(1)' }, context),
+    (error) => error.status === 400,
+  );
+});
+
+test('confirmed notification previews dispatch only after owner confirmation and are audited', async () => {
+  const pendingAction = {
+    id: '12edc105-e218-4f2a-8903-57d58f42dd1b',
+    actor_id: 'owner-id',
+    action_type: 'send_store_notification',
+    payload: { title: 'عرض جديد', message: 'وصلت تشكيلة جديدة' },
+    preview: { title: 'إرسال إشعار لجميع المشتركين' },
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+    confirmed_at: null,
+    canceled_at: null,
+  };
+  let dispatchCount = 0;
+  const logs = [];
+  const supabase = {
+    from(table) {
+      const filters = {};
+      let operation = 'select';
+      let value;
+      const query = {
+        select() { return this; },
+        eq(field, expected) { filters[field] = expected; return this; },
+        is() { return this; },
+        update(next) { operation = 'update'; value = next; return this; },
+        insert(next) { operation = 'insert'; value = next; return this; },
+        maybeSingle: async () => {
+          if (table === 'assistant_pending_actions' && operation === 'select') return { data: pendingAction, error: null };
+          if (table === 'assistant_pending_actions' && operation === 'update') return { data: { id: pendingAction.id }, error: null };
+          return { data: null, error: null };
+        },
+        single: async () => {
+          logs.push(value);
+          return { data: { id: 5 }, error: null };
+        },
+        then(resolve, reject) {
+          if (table === 'change_logs' && operation === 'update') logs.push(value);
+          return Promise.resolve({ error: null }).then(resolve, reject);
+        },
+      };
+      return query;
+    },
+  };
+
+  const preview = await executeAssistantTool('prepare_store_notification', {
+    title: 'عرض جديد',
+    message: 'وصلت تشكيلة جديدة',
+  }, { supabase: fakeSupabase([]), actorId: 'owner-id' });
+  assert.equal(preview.pending_action.type, 'send_store_notification');
+  assert.equal(dispatchCount, 0);
+
+  const confirmed = await confirmAssistantAction(supabase, 'owner-id', pendingAction.id, {
+    sendNotification: async (title, message) => {
+      dispatchCount += 1;
+      assert.equal(title, 'عرض جديد');
+      assert.equal(message, 'وصلت تشكيلة جديدة');
+      return { sent: 4 };
+    },
+  });
+  assert.equal(confirmed.delivery.sent, 4);
+  assert.equal(dispatchCount, 1);
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0].action_type, 'notification_sent');
+  assert.equal(logs[1].new_state.status, 'sent');
 });
 
 test('batch product previews chain expected states without rereading the catalog', async () => {
