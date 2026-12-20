@@ -14,10 +14,11 @@ import {
 } from '../lib/adminAssistantApi';
 import { useArabicSpeechRecognition } from '../hooks/useArabicSpeechRecognition';
 
-type Attachment = { id: string; url?: string; name: string; progress: number; error?: string; preview?: string; file?: File };
+type InlineImage = { mimeType: string; data: string };
+type ProductImage = { url: string; label: string };
+type Attachment = { id: string; url?: string; name: string; progress: number; error?: string; preview?: string; file?: File; image?: InlineImage };
 type PendingCard = { action: AssistantPendingAction; status: 'pending' | 'confirmed' | 'cancelled'; busy: boolean };
-type ChatMessage = { id: string; role: 'owner' | 'assistant'; text: string; attachments?: Attachment[]; actions?: PendingCard[] };
-type AssistantRequestChunk = { message: string; urls: string[] };
+type ChatMessage = { id: string; role: 'owner' | 'assistant'; text: string; attachments?: Attachment[]; actions?: PendingCard[]; images?: ProductImage[] };
 
 function isVideoFile(file: File) {
   return file.type.startsWith('video/') || /\.(?:mp4|webm|mov|ogv|m4v|mpeg|3gp|3g2)$/i.test(file.name);
@@ -60,46 +61,18 @@ function parseExternalLinks(value: string) {
   }))];
 }
 
-function splitAssistantRequest(message: string, urls: string[]): AssistantRequestChunk[] {
-  const lines = message.split(/\r?\n/);
-  const prefix: string[] = [];
-  const blocks: string[][] = [];
-  let currentBlock: string[] = [];
-  let foundList = false;
-  for (const line of lines) {
-    if (/^\s*(?:[-*•]|\d{1,3}[.)、-])\s+/.test(line)) {
-      if (currentBlock.length) blocks.push(currentBlock);
-      currentBlock = [line];
-      foundList = true;
-    } else if (foundList) currentBlock.push(line);
-    else prefix.push(line);
+const geminiImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif']);
+
+async function toGeminiImage(blob: Blob): Promise<InlineImage> {
+  if (!geminiImageTypes.has(blob.type)) throw new Error('تعذر إرسال هذه الصورة إلى المساعد بصيغتها الحالية. اختر PNG أو JPG أو WEBP أو HEIC.');
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   }
-  if (currentBlock.length) blocks.push(currentBlock);
-
-  const urlGroups = Array.from({ length: Math.ceil(urls.length / 3) }, (_, index) => urls.slice(index * 3, index * 3 + 3));
-  const hasItemList = blocks.length > 1;
-  if (!hasItemList && urlGroups.length <= 1) return [{ message, urls }];
-
-  const itemsPerChunk = hasItemList
-    ? Math.max(1, Math.min(3, Math.ceil(blocks.length / Math.max(1, urlGroups.length))))
-    : 0;
-  const itemGroups = hasItemList
-    ? Array.from({ length: Math.ceil(blocks.length / itemsPerChunk) }, (_, index) => blocks.slice(index * itemsPerChunk, index * itemsPerChunk + itemsPerChunk))
-    : [];
-  const count = Math.max(itemGroups.length, urlGroups.length);
-  return Array.from({ length: count }, (_, index) => {
-    let chunkMessage = message;
-    if (itemGroups.length) {
-      const selectedItems = itemGroups[Math.min(index, itemGroups.length - 1)];
-      chunkMessage = [...prefix, ...selectedItems.flat()].join('\n').trim();
-      if (index >= itemGroups.length) {
-        chunkMessage += '\n\nهذه الدفعة تكمل الروابط المرفقة بالطلب؛ لا تكرر أي تغييرات سبق تجهيزها.';
-      }
-    } else if (index > 0) {
-      chunkMessage += '\n\nعالج روابط هذه الدفعة فقط، ولا تكرر أي تغييرات أخرى سبق تجهيزها.';
-    }
-    return { message: chunkMessage, urls: urlGroups[index] || [] };
-  });
+  const data = btoa(binary);
+  if (data.length > 3_000_000) throw new Error('الصورة كبيرة جداً للتحليل المباشر. اختر صورة أصغر أو مضغوطة.');
+  return { mimeType: blob.type, data };
 }
 
 function ProductSummary({ product }: { product: Record<string, unknown> }) {
@@ -229,13 +202,14 @@ export default function AdminAssistant() {
       const uploadBlob = isImageFile(file)
         ? await optimizeImageForUpload(file)
         : new Blob([file], { type: videoMimeType(file) || file.type });
+      const image = isImageFile(file) ? await toGeminiImage(uploadBlob) : undefined;
       const url = await saveUploadedMedia(uploadBlob, file.name, false, (progress) => {
         setAttachments((current) => current.map((item) => item.id === id ? { ...item, progress } : item));
       });
       const parsedUrl = new URL(url);
       if (parsedUrl.protocol !== 'https:') throw new Error('تعذر الحصول على رابط تخزين HTTPS دائم لهذا الملف.');
       setAttachments((current) => current.map((item) => item.id === id
-        ? { ...item, url: parsedUrl.href, error: undefined, progress: 100 }
+        ? { ...item, url: parsedUrl.href, image, error: undefined, progress: 100 }
         : item));
       setError('');
     } catch (cause) {
@@ -311,53 +285,42 @@ export default function AdminAssistant() {
       setError('أعد رفع المرفقات الفاشلة أو أزلها قبل الإرسال.');
       return;
     }
-    const text = message.trim().length ? message : 'يرجى مراجعة الوسائط المرفقة.';
+    const text = message;
     const history = messages
       .filter((item) => item.id !== 'welcome')
-      .slice(-6)
-      .map((item) => ({ role: item.role === 'owner' ? 'user' as const : 'model' as const, text: item.text }));
+      .map((item) => ({
+        role: item.role === 'owner' ? 'user' as const : 'model' as const,
+        text: item.text,
+        images: item.attachments?.flatMap((attachment) => attachment.image ? [attachment.image] : []) || [],
+      }));
     const urls = readyAttachments.map((item) => item.url!);
-    const chunks = splitAssistantRequest(text, urls);
-    const batchId = chunks.length > 1 ? crypto.randomUUID() : undefined;
-    const collectedActions: AssistantPendingAction[] = [];
-    const collectedReplies: string[] = [];
+    const attachedImages = readyAttachments.flatMap((item) => item.image ? [item.image] : []);
+    const imageDataSize = [...history.flatMap((item) => item.images), ...attachedImages]
+      .reduce((total, image) => total + image.data.length, 0);
+    if (imageDataSize > 2_500_000) {
+      setError('تجاوزت صور المحادثة الحد المسموح للتحليل. ابدأ محادثة جديدة أو أزل الصور الكبيرة.');
+      return;
+    }
     setBusy(true);
-    setProgressText(chunks.length > 1 ? `جاري تجهيز الدفعة 1 من ${chunks.length}...` : 'جاري تجهيز الرد...');
+    setProgressText('جاري تجهيز الرد...');
     setError('');
     setMessages((current) => [...current, {
       id: crypto.randomUUID(), role: 'owner', text,
-      attachments: readyAttachments.map(({ id, name, url }) => ({ id, name, url, progress: 100 })),
+      attachments: readyAttachments.map(({ id, name, url, image }) => ({ id, name, url, image, progress: 100 })),
     }]);
     setMessage('');
     attachments.forEach((item) => { if (item.preview) URL.revokeObjectURL(item.preview); });
     setAttachments([]);
     try {
-      for (let index = 0; index < chunks.length; index += 1) {
-        setProgressText(chunks.length > 1
-          ? `جاري تجهيز الدفعة ${index + 1} من ${chunks.length}...`
-          : 'جاري تجهيز الرد...');
-        const result = await sendAssistantMessage(chunks[index].message, chunks[index].urls, history, batchId);
-        collectedActions.push(...result.pending_actions);
-        if (result.reply && !result.pending_actions.length) collectedReplies.push(result.reply);
-      }
-      const reply = collectedActions.length
-        ? `جهزت ${collectedActions.length} معاينة للتغييرات المطلوبة. راجعها ثم أكّدها معاً.`
-        : collectedReplies.join('\n') || 'تمت مراجعة الطلب.';
+      const result = await sendAssistantMessage(text, urls, history, undefined, attachedImages);
       setMessages((current) => [...current, {
-        id: crypto.randomUUID(), role: 'assistant', text: reply,
-        actions: addActionCards(collectedActions),
+        id: crypto.randomUUID(), role: 'assistant', text: result.reply,
+        actions: addActionCards(result.pending_actions),
+        images: result.images,
       }]);
     } catch (cause) {
-      if (collectedActions.length) {
-        setMessages((current) => [...current, {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text: `جهزت ${collectedActions.length} معاينة حتى الآن. راجعها قبل التأكيد؛ أُعيد طلبك إلى خانة الكتابة لإكمال الدفعات المتبقية.`,
-          actions: addActionCards(collectedActions),
-        }]);
-      }
       setMessage(message);
-      setAttachments(readyAttachments.map(({ id, name, url }) => ({ id, name, url, progress: 100 })));
+      setAttachments(readyAttachments.map(({ id, name, url, image }) => ({ id, name, url, image, progress: 100 })));
       setError(cause instanceof Error ? cause.message : 'تعذر الاتصال بالمساعد. حاول مرة أخرى.');
     } finally {
       setBusy(false);
@@ -485,6 +448,12 @@ export default function AdminAssistant() {
                       ? <video key={file.id} src={file.url} muted playsInline preload="metadata" aria-label={file.name} className="size-12 rounded-lg bg-[#e8e7da] object-cover" />
                       : <span key={file.id} className="max-w-40 truncate rounded-lg bg-white/70 px-2 py-1 text-xs">{file.name}</span>;
                 })}</div> : null}
+                {item.images?.length ? <div className="mt-2 grid grid-cols-3 gap-2">{item.images.map((image) => (
+                  <a key={image.url} href={image.url} target="_blank" rel="noreferrer" className="overflow-hidden rounded-lg border border-[#e1ddd2] bg-[#f7f6f0]">
+                    <img src={image.url} alt={image.label} loading="lazy" className="aspect-square w-full object-cover" />
+                    <span className="block truncate px-1.5 py-1 text-[10px] text-[#74705f]">{image.label}</span>
+                  </a>
+                ))}</div> : null}
                 {item.actions?.length === 1 && <ActionPreview card={item.actions[0]} onConfirm={() => void confirm(item.actions![0].action)} onCancel={() => void cancel(item.actions![0].action)} />}
                 {(item.actions?.length || 0) > 1 && (
                   <section className="mt-3 rounded-xl border border-[#c7c5ad] bg-[#fbfaf6] p-3" aria-label="معاينة مجموعة تغييرات">

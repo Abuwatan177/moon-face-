@@ -1,5 +1,5 @@
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
-export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-2.5-pro';
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 

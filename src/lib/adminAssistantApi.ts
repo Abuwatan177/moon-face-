@@ -22,6 +22,7 @@ export type AssistantReply = {
   reply: string;
   pending_actions: AssistantPendingAction[];
   pending_action?: AssistantPendingAction;
+  images?: { url: string; label: string }[];
 };
 
 async function request<T>(path: string, body: unknown) {
@@ -53,10 +54,11 @@ async function request<T>(path: string, body: unknown) {
 export function sendAssistantMessage(
   message: string,
   attachedUrls: string[],
-  history: { role: 'user' | 'model'; text: string }[] = [],
+  history: { role: 'user' | 'model'; text: string; images?: { mimeType: string; data: string }[] }[] = [],
   batchId?: string,
+  attachedImages: { mimeType: string; data: string }[] = [],
 ) {
-  return request<AssistantReply>('/api/admin/assistant/chat', { message, attachedUrls, history, batchId }).then((result) => ({
+  return request<AssistantReply>('/api/admin/assistant/chat', { message, attachedUrls, history, batchId, attachedImages }).then((result) => ({
     ...result,
     pending_actions: result.pending_actions || (result.pending_action ? [result.pending_action] : []),
   }));

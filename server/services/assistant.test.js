@@ -67,7 +67,7 @@ function fakeBatchSupabase(catalog) {
   };
 }
 
-test('assistant uses Gemini function calling and formats tool results without another model round-trip', async () => {
+test('assistant sends tool results back to Gemini before producing a natural reply', async () => {
   const previousKey = process.env.GEMINI_API_KEY;
   const previousModel = process.env.GEMINI_MODEL;
   const previousFetch = globalThis.fetch;
@@ -110,7 +110,16 @@ test('assistant uses Gemini function calling and formats tool results without an
     assert.equal(searchTool.parameters.required, undefined);
     assert.equal(request.tools[0].functionDeclarations.find(({ name }) => name === 'list_products').name, 'list_products');
     assert.equal(request.generationConfig.maxOutputTokens, 4096);
-    assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'low');
+    assert.equal(request.generationConfig.thinkingConfig, undefined);
+    if (requestCount === 2) {
+      assert.deepEqual(request.contents.at(-1), {
+        role: 'user',
+        parts: [{ functionResponse: { name: 'list_categories', response: { result: [] } } }],
+      });
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ما في تصنيفات مضافة حالياً.' }] } }],
+      }), { status: 200 });
+    }
     return new Response(JSON.stringify({
       candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'list_categories', args: {} } }] } }],
     }), { status: 200 });
@@ -122,8 +131,8 @@ test('assistant uses Gemini function calling and formats tool results without an
       actorId: 'owner-id',
       input: { message: 'اعرض التصنيفات' },
     });
-    assert.equal(requestCount, 1);
-    assert.equal(result.reply, 'لا توجد تصنيفات حالياً.');
+    assert.equal(requestCount, 2);
+    assert.equal(result.reply, 'ما في تصنيفات مضافة حالياً.');
     assert.deepEqual(result.pending_actions, []);
   } finally {
     globalThis.fetch = previousFetch;
@@ -146,6 +155,12 @@ test('multiple Gemini tool calls become one staged pending-actions response', as
     requestCount += 1;
     const request = JSON.parse(options.body);
     assert.equal(request.generationConfig.maxOutputTokens, 4096);
+    if (requestCount === 2) {
+      assert.equal(request.contents.at(-1).parts.length, 2);
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'حضّرت معاينتين لتعديل السعرين.' }] } }],
+      }), { status: 200 });
+    }
     return new Response(JSON.stringify({
       candidates: [{
         content: {
@@ -168,7 +183,8 @@ test('multiple Gemini tool calls become one staged pending-actions response', as
       actorId: 'owner-id',
       input: { message: 'عدّل سعر المنتجين', attachedUrls: [], batchId },
     });
-    assert.equal(requestCount, 1);
+    assert.equal(requestCount, 2);
+    assert.equal(result.reply, 'حضّرت معاينتين لتعديل السعرين.');
     assert.equal(result.pending_actions.length, 2);
     assert.equal(result.pending_action, undefined);
     assert.equal(supabase.pending[1].payload.expectedState[0].price, 25);
@@ -182,23 +198,27 @@ test('multiple Gemini tool calls become one staged pending-actions response', as
   }
 });
 
-test('large current prompt and all media URLs remain intact while history is limited to six', async () => {
+test('full conversation, current prompt, media URLs, and inline images reach Gemini', async () => {
   const previousKey = process.env.GEMINI_API_KEY;
   const previousFetch = globalThis.fetch;
   process.env.GEMINI_API_KEY = 'test-gemini-key';
   const message = `تعديل كبير\n${'وصف المنتج '.repeat(700)}`;
   const attachedUrls = Array.from({ length: 15 }, (_, index) => `${index === 0 ? 'http' : 'https'}://cdn.example.com/${index}.webp?signature=${'a'.repeat(1200)}`);
-  const history = Array.from({ length: 6 }, (_, index) => ({
+  const history = Array.from({ length: 10 }, (_, index) => ({
     role: index % 2 === 0 ? 'user' : 'model',
     text: `history-${index}`,
+    images: index === 0 ? [{ mimeType: 'image/png', data: 'aW1hZ2U=' }] : [],
   }));
+  const attachedImages = [{ mimeType: 'image/webp', data: 'Y3VycmVudA==' }];
   globalThis.fetch = async (_url, options) => {
     const request = JSON.parse(options.body);
-    assert.equal(request.contents.length, 7);
-    assert.deepEqual(request.contents.slice(0, 6).map((item) => item.parts[0].text), ['history-0', 'history-1', 'history-2', 'history-3', 'history-4', 'history-5']);
-    const currentText = request.contents[6].parts[0].text;
+    assert.equal(request.contents.length, 11);
+    assert.deepEqual(request.contents.slice(0, 10).map((item) => item.parts[0].text), Array.from({ length: 10 }, (_, index) => `history-${index}`));
+    assert.deepEqual(request.contents[0].parts[1].inlineData, { mimeType: 'image/png', data: 'aW1hZ2U=' });
+    const currentText = request.contents[10].parts[0].text;
     assert.ok(currentText.startsWith(message));
     for (const url of attachedUrls) assert.ok(currentText.includes(url));
+    assert.deepEqual(request.contents[10].parts[1].inlineData, { mimeType: 'image/webp', data: 'Y3VycmVudA==' });
     return new Response(JSON.stringify({
       candidates: [{ content: { role: 'model', parts: [{ text: 'تمت مراجعة الطلب.' }] } }],
     }), { status: 200 });
@@ -207,7 +227,7 @@ test('large current prompt and all media URLs remain intact while history is lim
     const result = await handleAssistantChat({
       supabase: fakeSupabase(),
       actorId: 'owner-id',
-      input: { message, attachedUrls, history },
+      input: { message, attachedUrls, history, attachedImages },
     });
     assert.equal(result.reply, 'تمت مراجعة الطلب.');
   } finally {
@@ -253,23 +273,29 @@ test('natural Arabic requests always reach Gemini and execute its selected tools
     },
   ];
   const catalog = [
-    { id: 8, name: 'حجاب وردي', category: 'حجاب', price: 20, stock: 3, status: 'published' },
-    { id: 9, name: 'فستان سهرة', category: 'فساتين', price: 75, stock: 1, status: 'draft' },
+    { id: 8, name: 'حجاب وردي', category: 'حجاب', price: 20, stock: 3, status: 'published', image: 'https://cdn.example.com/hijab.webp' },
+    { id: 9, name: 'فستان سهرة', category: 'فساتين', price: 75, stock: 1, status: 'draft', image: 'https://cdn.example.com/dress.webp' },
   ];
   let requestCount = 0;
   globalThis.fetch = async (_url, options) => {
     requestCount += 1;
     const request = JSON.parse(options.body);
-    const currentMessage = request.contents.at(-1).parts[0].text;
-    const scenario = scenarios.find(({ message }) => currentMessage.includes(message));
-    assert.ok(scenario, 'Gemini should receive the unmodified current user message.');
     assert.equal(request.tools[0].functionDeclarations.length, assistantToolDefinitions.length);
-    if (scenario.message === 'غير سعرهم ل ٦٠') {
+    const requestText = request.contents.flatMap((item) => item.parts)
+      .map((part) => part.text || '').join('\n');
+    const scenario = scenarios.find(({ message }) => requestText.includes(message));
+    assert.ok(scenario, 'Gemini should receive the unmodified current user message.');
+    if (requestCount === 1 && scenario.message === 'غير سعرهم ل ٦٠') {
       assert.deepEqual(request.contents.slice(-3).map((item) => item.parts[0].text), [
         'المنتج رقم 8',
         'سأعمل على المنتج رقم 8.',
         scenario.message,
       ]);
+    }
+    if (requestCount % 2 === 0) {
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'راجعت المنتجات المطلوبة.' }] } }],
+      }), { status: 200 });
     }
     return new Response(JSON.stringify({
       candidates: [{ content: { role: 'model', parts: [{ functionCall: scenario.functionCall }] } }],
@@ -283,14 +309,13 @@ test('natural Arabic requests always reach Gemini and execute its selected tools
         actorId: 'owner-id',
         input: { message: scenario.message, history: scenario.history },
       });
-      assert.equal(requestCount, scenarios.indexOf(scenario) + 1);
+      assert.equal(requestCount, (scenarios.indexOf(scenario) + 1) * 2);
       if (scenario.functionCall.name === 'update_product') {
         assert.equal(result.pending_actions.length, 1);
         assert.equal(result.pending_actions[0].preview.after.price, 60);
       } else {
-        assert.match(result.reply, /عدد المنتجات المعروضة: 2/);
-        assert.match(result.reply, /حجاب وردي — ₪20/);
-        assert.match(result.reply, /فستان سهرة — ₪75/);
+        assert.equal(result.reply, 'راجعت المنتجات المطلوبة.');
+        assert.ok(result.images.some(({ url }) => url === 'https://cdn.example.com/hijab.webp'));
       }
     }
   } finally {
@@ -303,6 +328,61 @@ test('natural Arabic requests always reach Gemini and execute its selected tools
   }
 });
 
+test('Gemini can inspect a product and prepare an inferred edit in the same turn', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  clearAssistantContextCache();
+  let requestCount = 0;
+  globalThis.fetch = async (_url, options) => {
+    requestCount += 1;
+    const request = JSON.parse(options.body);
+    if (requestCount === 1) {
+      assert.match(request.contents.at(-1).parts[0].text, /ارفع سعر الحجاب الوردي/);
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'list_products', args: {} } }] } }],
+      }), { status: 200 });
+    }
+    if (requestCount === 2) {
+      const readResult = request.contents.at(-1).parts[0].functionResponse.response.result;
+      assert.equal(readResult[0].image, 'https://cdn.example.com/hijab.webp');
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'update_product', args: { product_id: 8, price: 60 } } }] } }],
+      }), { status: 200 });
+    }
+    const actionResult = request.contents.at(-1).parts[0].functionResponse.response.result;
+    assert.equal(actionResult.pending_action.preview.after.price, 60);
+    return new Response(JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'حضّرت معاينة رفع السعر إلى ٦٠ شيكلاً.' }] } }],
+    }), { status: 200 });
+  };
+  const supabase = fakeBatchSupabase([{
+    id: 8,
+    name: 'حجاب وردي',
+    category: 'حجاب',
+    price: 20,
+    stock: 3,
+    status: 'published',
+    image: 'https://cdn.example.com/hijab.webp',
+  }]);
+  try {
+    const result = await handleAssistantChat({
+      supabase,
+      actorId: 'owner-id',
+      input: { message: 'ارفع سعر الحجاب الوردي إلى ٦٠ شيكلاً' },
+    });
+    assert.equal(requestCount, 3);
+    assert.equal(result.pending_actions.length, 1);
+    assert.equal(result.pending_actions[0].preview.after.price, 60);
+    assert.equal(result.reply, 'حضّرت معاينة رفع السعر إلى ٦٠ شيكلاً.');
+  } finally {
+    globalThis.fetch = previousFetch;
+    clearAssistantContextCache();
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
 test('undo messages reach Gemini and return a confirmation preview', async () => {
   const previousKey = process.env.GEMINI_API_KEY;
   const previousFetch = globalThis.fetch;
@@ -311,7 +391,12 @@ test('undo messages reach Gemini and return a confirmation preview', async () =>
   globalThis.fetch = async (_url, options) => {
     requestCount += 1;
     const request = JSON.parse(options.body);
-    assert.equal(request.contents.at(-1).parts[0].text, 'تراجع عن آخر تعديل');
+    if (requestCount === 1) assert.equal(request.contents.at(-1).parts[0].text, 'تراجع عن آخر تعديل');
+    if (requestCount > 1) {
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'جهزت معاينة التراجع، ولن يُطبّق قبل التأكيد.' }] } }],
+      }), { status: 200 });
+    }
     return new Response(JSON.stringify({
       candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'undo_last_change', args: {} } }] } }],
     }), { status: 200 });
@@ -346,10 +431,10 @@ test('undo messages reach Gemini and return a confirmation preview', async () =>
       actorId: 'owner-id',
       input: { message: 'تراجع عن آخر تعديل' },
     });
-    assert.equal(requestCount, 1);
+    assert.equal(requestCount, 2);
     assert.equal(result.pending_actions.length, 1);
     assert.equal(result.pending_actions[0].type, 'undo_last_change');
-    assert.match(result.reply, /أكّد أو ألغِ/);
+    assert.match(result.reply, /لن يُطبّق قبل التأكيد/);
   } finally {
     globalThis.fetch = previousFetch;
     if (previousKey === undefined) delete process.env.GEMINI_API_KEY;

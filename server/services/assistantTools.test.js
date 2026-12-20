@@ -64,27 +64,17 @@ test('write tool rejects invalid input before touching storage', async () => {
   assert.equal(supabase.liveWrites, 0);
 });
 
-test('empty or generic product searches return the complete catalog with normalized fields', async () => {
+test('empty product searches return full product details including image URLs', async () => {
   const catalog = [
-    { id: 1, name: 'حجاب وردي', category: 'حجاب', price: 20, stock: 4, status: 'published' },
+    { id: 1, name: 'حجاب وردي', category: 'حجاب', price: 20, stock: 4, status: 'published', image: 'https://cdn.example.com/hijab.webp', colors: [{ name: 'وردي', image: 'https://cdn.example.com/pink.webp' }] },
     { id: 2, nameAr: 'فستان', category_id: 'فساتين', price: 90, stock: 2, status: 'draft', isArchived: true },
   ];
   const supabase = fakeSupabase(catalog);
-  for (const input of [
-    {},
-    { query: null },
-    { query: '' },
-    { query: 'كل المنتجات الموجودة بالمتجر' },
-    { query: 'قائمة المنتجات' },
-    { query: 'أسعار المنتجات' },
-    { query: 'المنتجات كلها' },
-  ]) {
-    const result = await executeAssistantTool('search_products', input, { supabase, actorId: 'owner-id' });
-    assert.deepEqual(result, [
-      { id: 1, name: 'حجاب وردي', price: 20, stock: 4, status: 'published', category_id: 'حجاب', isArchived: false },
-      { id: 2, name: 'فستان', price: 90, stock: 2, status: 'draft', category_id: 'فساتين', isArchived: true },
-    ]);
-  }
+  const result = await executeAssistantTool('search_products', {}, { supabase, actorId: 'owner-id' });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].image, 'https://cdn.example.com/hijab.webp');
+  assert.equal(result[0].colors[0].image, 'https://cdn.example.com/pink.webp');
+  assert.equal(result[1].category_id, 'فساتين');
 });
 
 test('list_products supports optional status and limit while returning all products by default', async () => {
@@ -98,7 +88,8 @@ test('list_products supports optional status and limit while returning all produ
   const limited = await executeAssistantTool('list_products', { limit: 1 }, { supabase, actorId: 'owner-id' });
 
   assert.equal(all.length, 2);
-  assert.deepEqual(Object.keys(all[0]), ['id', 'name', 'price', 'stock', 'status', 'category_id', 'isArchived']);
+  assert.ok(all[0].image !== undefined);
+  assert.ok(Array.isArray(all[0].colors));
   assert.deepEqual(drafts.map(({ id }) => id), [2]);
   assert.deepEqual(limited.map(({ id }) => id), [1]);
 });

@@ -156,8 +156,8 @@ const schemas = {
 
 const toolDefinitions = [
   { name: 'get_store_summary', description: 'عرض ملخص المبيعات والطلبات والمخزون المنخفض للفترة المحددة.', parameters: { type: 'object', properties: { period: { type: 'string', enum: ['7d', '30d', '90d'] } }, required: ['period'], additionalProperties: false } },
-  { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف. اترك query فارغاً أو احذفه لعرض كل المنتجات.', parameters: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false } },
-  { name: 'list_products', description: 'عرض المنتجات مع الأسماء والأسعار والمخزون والحالة ومعرف التصنيف. استخدمها لطلبات كل المنتجات أو قوائم الأسعار؛ أضف status أو limit فقط عند طلبهما.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'published'] }, limit: { type: 'integer' } }, additionalProperties: false } },
+  { name: 'search_products', description: 'البحث في المنتجات بالاسم أو الوصف أو التصنيف. أعد كل تفاصيل المنتجات المطابقة بما فيها الصور والألوان والأسعار والمخزون والتصنيف.', parameters: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false } },
+  { name: 'list_products', description: 'عرض تفاصيل المنتجات بما فيها روابط الصور والوسائط والألوان والأسعار والوصف والمخزون والحالة والتصنيف. استخدمها لقراءة كتالوج المتجر، ويمكن تحديد status أو limit إذا طلب المالك ذلك.', parameters: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'published'] }, limit: { type: 'integer' } }, additionalProperties: false } },
   { name: 'list_categories', description: 'عرض التصنيفات المتاحة ومعرفاتها الحالية.' },
   { name: 'get_site_settings', description: 'قراءة إعدادات الواجهة أو المحتوى أو الولاء أو عجلة الحظ الحالية.', parameters: { type: 'object', properties: { section: { type: 'string', enum: ['storefront', 'content', 'loyalty', 'wheel'] } }, additionalProperties: false } },
   { name: 'create_product_draft', description: 'اقتراح إنشاء مسودة منتج بكل التفاصيل: الأسعار والخصم والنوع والشارة والألوان والمقاسات والوسائط.', parameters: { type: 'object', properties: { name: { type: 'string' }, price: { type: 'number' }, description: { type: 'string' }, category_id: { type: 'string' }, stock: { type: 'integer' }, image_urls: { type: 'array', items: { type: 'string' } }, video_url: { type: 'string' }, original_price: { type: 'number' }, product_type: { type: 'string' }, badge: { type: 'string' }, color_name: { type: 'string' }, sizes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' } }, required: ['name', 'available'] } }, colors: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, available: { type: 'boolean' }, image: { type: 'string' }, customColor: { type: 'string' }, images: { type: 'array', items: { type: 'string' } }, media: { type: 'array', items: { type: 'object', properties: { type: { type: 'string', enum: ['image', 'video'] }, url: { type: 'string' } }, required: ['type', 'url'] } }, sizeAvailability: { type: 'array', items: { type: 'object', properties: { size: { type: 'string' }, available: { type: 'boolean' } }, required: ['size', 'available'] } } }, required: ['name', 'available'] } } }, required: ['name', 'price', 'description', 'category_id', 'stock', 'image_urls'], additionalProperties: false } },
@@ -328,15 +328,6 @@ const wheelConfigSchema = z.object({
 ) && (
   slice.rewardType !== 'points' || Number.isInteger(slice.rewardValue) && slice.rewardValue >= 1
 )), 'قيمة الجائزة غير صالحة.');
-
-function isGenericProductListQuery(query) {
-  const normalized = String(query || '').normalize('NFKC').toLocaleLowerCase()
-    .replace(/[\u064B-\u065F\u0670ـ]/g, '')
-    .replace(/[،,؟?!؛:]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return /^(?:(?:اعرضلي|اعرض|اظهر|ارني|وريني|ورجيني|اعطيني|show|list|get|display|قائمة|سعر|[اأإآ]سعار(?:هم|ها)?)\s+)?(?:(?:كل|جميع|كافة|all|every)\s+)?(?:المنتجات?|products?)(?:\s+(?:كلها|كلهم|جميعها|all))?(?:\s+(?:الموجودة|الموجود))?(?:\s+(?:(?:في\s+)?(?:ب)?(?:ال)?متجر|in\s+(?:the\s+)?store))?(?:\s+(?:(?:و)?(?:[اأإآ]سعار(?:هم|ها)?|ال[اأإآ]سعار)|(?:and\s+)?prices?))?$/i.test(normalized);
-}
 
 const actionTypes = new Set([
   'create_product_draft',
@@ -529,14 +520,38 @@ function productById(catalog, id) {
 }
 
 function assistantProductSummary(product) {
+  const colors = (Array.isArray(product.colors) ? product.colors : []).map((color) => ({
+    name: String(color.name || ''),
+    available: color.available !== false,
+    image: typeof color.image === 'string' ? color.image : '',
+    images: Array.isArray(color.images) ? color.images.filter((url) => typeof url === 'string') : [],
+    media: Array.isArray(color.media)
+      ? color.media.filter((media) => media && typeof media.url === 'string').map(({ type, url }) => ({ type, url }))
+      : [],
+  }));
+  const images = Array.isArray(product.images)
+    ? product.images.map((image) => typeof image === 'string'
+      ? image
+      : image && typeof image.img === 'string' ? { color: image.color || '', img: image.img } : null).filter(Boolean)
+    : [];
+  const media = Array.isArray(product.media)
+    ? product.media.filter((item) => item && typeof item.url === 'string').map(({ type, url }) => ({ type, url }))
+    : [];
   return {
     id: product.id ?? null,
     name: String(product.name || product.nameAr || ''),
     price: product.price ?? null,
+    originalPrice: product.originalPrice ?? null,
+    description: String(product.description || ''),
     stock: Number.isInteger(product.stock) ? product.stock : null,
     status: product.status || 'published',
     category_id: product.category_id ?? product.category ?? null,
+    productType: product.productType ?? null,
     isArchived: Boolean(product.isArchived),
+    image: typeof product.image === 'string' ? product.image : '',
+    images,
+    media,
+    colors,
   };
 }
 
@@ -745,7 +760,7 @@ async function runTool(name, input, context) {
   }
   if (name === 'search_products') {
     const catalog = await loadCatalog(supabase);
-    const query = isGenericProductListQuery(args.query) ? '' : args.query.toLocaleLowerCase();
+    const query = args.query.toLocaleLowerCase();
     const matches = query
       ? catalog.filter((product) => [product.name, product.nameAr, product.description, product.category, product.category_id]
         .some((value) => String(value || '').toLocaleLowerCase().includes(query))).slice(0, 30)
